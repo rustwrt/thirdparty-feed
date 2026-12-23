@@ -667,14 +667,14 @@ def download_verified(item: PackageFile, cache_dir: Path) -> Path:
     urls = [item.download_urls.get(arch, item.source_urls[arch])
             for arch in sorted(item.source_urls)]
     last_error = None
-    for attempt in range(8):
+    for attempt in range(4):
         url = urls[attempt % len(urls)]
         digest = hashlib.sha256()
         written = 0
         try:
             request = urllib.request.Request(
                 url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(request, timeout=180) as response, \
+            with urllib.request.urlopen(request, timeout=60) as response, \
                     open(target, "wb") as handle:
                 while True:
                     chunk = response.read(1024 * 256)
@@ -693,14 +693,14 @@ def download_verified(item: PackageFile, cache_dir: Path) -> Path:
                 if attempt >= len(urls) - 1:
                     break
                 continue
-            if attempt < 7:
-                time.sleep(min(120, 5 * 2**attempt))
+            if attempt < 3:
+                time.sleep(5 * 2**attempt)
             continue
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             last_error = error
             target.unlink(missing_ok=True)
-            if attempt < 7:
-                time.sleep(min(120, 5 * 2**attempt))
+            if attempt < 3:
+                time.sleep(5 * 2**attempt)
             continue
         if written == item.size and digest.hexdigest() == item.sha256:
             return target

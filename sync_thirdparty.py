@@ -258,7 +258,8 @@ def _depends_alternatives(depends: str) -> list:
     return groups
 
 
-def collect_files(indexes: dict, base_url: str, excluded=EXCLUDED_PACKAGES):
+def collect_files(indexes: dict, base_url: str, excluded=EXCLUDED_PACKAGES,
+                  excluded_shas=frozenset()):
     """Merge per-arch indexes into exact-dedup variants + per-arch entries.
 
     Returns (files, by_arch, stats): files keyed by (filename, sha256);
@@ -270,13 +271,40 @@ def collect_files(indexes: dict, base_url: str, excluded=EXCLUDED_PACKAGES):
     files: dict = {}
     by_arch: dict = {}
     stats = {}
+    # Broken-variant cascade: entries whose variant is excluded (upstream
+    # file 404 on every serving arch) are dropped; a package left with no
+    # entry in an arch then also drops dependents in that arch, unless a
+    # remaining package Provides the name.  Names absent from the index
+    # entirely are external (base feed) and never trigger removal.
+    removed = {}  # arch -> set of id(entry)
+    for arch in sorted(indexes):
+        entries = indexes[arch]
+        gone = {id(e) for e in entries
+                if e.get('Package', '') in excluded
+                or (e.get('SHA256sum') or '').lower() in excluded_shas}
+        while True:
+            remaining = [e for e in entries if id(e) not in gone]
+            present = {e.get('Package', '') for e in entries}
+            alive = {e.get('Package', '') for e in remaining}
+            for e in remaining:
+                for names in _depends_alternatives(e.get('Provides', '')):
+                    alive.update(names)
+            dead_names = (present - alive) | set(excluded)
+            newly = {id(e) for e in remaining
+                     if any(names and all(n in dead_names for n in names)
+                            for names in _depends_alternatives(
+                                e.get('Depends', '')))}
+            if not newly:
+                break
+            gone |= newly
+        removed[arch] = gone
     for arch in sorted(indexes):
         entries = indexes[arch]
         arch_stats = {"entries": len(entries), "excluded": 0, "bytes": 0}
         kept = []
         for entry in entries:
             package = entry.get("Package", "")
-            if package in excluded:
+            if package in excluded or id(entry) in removed[arch]:
                 arch_stats["excluded"] += 1
                 continue
             filename = entry.get("Filename", "")
@@ -479,6 +507,7 @@ def plan_diff(desired: list, live_assets: dict, previous: dict | None = None):
 # --------------------------------------------------------------------------
 
 def build_manifest(files: dict, by_arch: dict, repo: str, generated_at: str,
+                   broken_variants=(),
                    state_time: str = "") -> dict:
     assets = [item.manifest_entry(repo) for item in
               sorted(files.values(), key=lambda i: (i.release_tag, i.asset_name))]
@@ -510,6 +539,7 @@ def build_manifest(files: dict, by_arch: dict, repo: str, generated_at: str,
         "generated_at": generated_at,
         "state_time": state_time,
         "excluded_packages": sorted(EXCLUDED_PACKAGES),
+        "broken_variants": sorted(broken_variants),
         "asset_count": len(assets),
         "total_bytes": sum(item.size for item in files.values()),
         "entry_count": sum(len(v) for v in entries.values()),
@@ -709,18 +739,25 @@ def sync_release(tag: str, items: list, args, cache_dir: Path,
                for i in range(0, len(upload), args.batch_size)]
 
     def do_batch(batch):
-        paths = []
+        paths, failures = [], []
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=args.jobs) as pool:
+            futures = {pool.submit(download_verified, item, cache_dir): item
+                       for item in batch}
+            for future in concurrent.futures.as_completed(futures):
+                item = futures[future]
+                try:
+                    paths.append(future.result())
+                except Exception as error:  # noqa: BLE001
+                    failures.append((item, error))
         try:
-            with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=args.jobs) as pool:
-                paths = list(pool.map(
-                    lambda item: download_verified(item, cache_dir), batch))
-            gh_upload(args.repo, tag, paths)
+            if paths:
+                gh_upload(args.repo, tag, paths)
         finally:
             if not args.keep_cache:
                 for path in paths:
                     path.unlink(missing_ok=True)
-        return len(batch)
+        return len(paths), failures
 
     # A failed batch (upstream 503, gh hiccup) must not abort the release:
     # finish the rest, then retry failed batches once.  Anything still
@@ -730,21 +767,35 @@ def sync_release(tag: str, items: list, args, cache_dir: Path,
     for pass_no in (1, 2):
         if not pending:
             break
-        failed = []
+        failed_items = []
         with concurrent.futures.ThreadPoolExecutor(
                 max_workers=args.upload_jobs) as pool:
             futures = {pool.submit(do_batch, batch): batch
                        for batch in pending}
             for future in concurrent.futures.as_completed(futures):
                 try:
-                    uploaded += future.result()
+                    done, failures = future.result()
+                    uploaded += done
                     print(f"[{tag}] uploaded {uploaded}/{len(upload)}",
                           flush=True)
-                except Exception as error:  # noqa: BLE001 - report + retry
-                    failed.append(futures[future])
+                    for item, error in failures:
+                        print(f"[{tag}] item failed (pass {pass_no}): "
+                              f"{item.filename}: {error}", flush=True)
+                        if '404' in str(error):
+                            args._broken.append({
+                                'package': item.package,
+                                'filename': item.filename,
+                                'sha256': item.sha256,
+                                'archs': sorted(item.arches),
+                                'error': str(error)[:200]})
+                        else:
+                            failed_items.append(item)
+                except Exception as error:  # noqa: BLE001 - upload failure
+                    failed_items.extend(futures[future])
                     print(f"[{tag}] batch failed (pass {pass_no}): {error}",
                           flush=True)
-        pending = failed
+        pending = [failed_items[i:i + args.batch_size]
+                   for i in range(0, len(failed_items), args.batch_size)]
         if pending and pass_no == 1:
             print(f"[{tag}] retrying {len(pending)} failed batches",
                   flush=True)
@@ -809,6 +860,11 @@ def main(argv=None) -> int:
                         help="also write thirdparty-manifest.json.gz here")
     parser.add_argument("--state-time", default="",
                         help="feed state-time the indexes came from")
+    parser.add_argument("--exclude-sha-file",
+                        help="JSON list of variant sha256 to exclude "
+                             "(upstream-broken files); dependents cascade")
+    parser.add_argument("--broken-out",
+                        help="write JSON list of 404-broken variants here")
     parser.add_argument("--prune-extra", action="store_true",
                         help="delete live .ipk assets not in the desired "
                              "set (previous generation) after verify")
@@ -834,7 +890,15 @@ def main(argv=None) -> int:
     for arch in arches:
         indexes[arch] = fetched[arch]
         print(f"index {arch}: {len(indexes[arch])} entries", flush=True)
-    files, by_arch, stats = collect_files(indexes, args.base_url)
+    excluded_shas = frozenset()
+    if args.exclude_sha_file:
+        excluded_shas = frozenset(
+            entry['sha256'] if isinstance(entry, dict) else entry
+            for entry in json.loads(Path(args.exclude_sha_file).read_text()))
+        print(f"excluding {len(excluded_shas)} broken variants")
+    args._broken = []
+    files, by_arch, stats = collect_files(indexes, args.base_url,
+                                          excluded_shas=excluded_shas)
     releases = plan_releases(files, args.max_assets)
 
     print("\nper-arch (index entries, excluded, kept):")
@@ -856,7 +920,8 @@ def main(argv=None) -> int:
 
     generated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     manifest = build_manifest(files, by_arch, args.repo, generated_at,
-                              args.state_time)
+                              broken_variants=sorted(excluded_shas),
+                              state_time=args.state_time)
     manifest_gz = manifest_gzip_bytes(manifest)
     date = time.strftime("%Y%m%d", time.gmtime())
     mtag, msha = manifest_tag(manifest_gz, date)
@@ -908,6 +973,10 @@ def main(argv=None) -> int:
               f"uploaded={result['uploaded']} skipped={result['skipped']} "
               f"extra={result['extra']}")
 
+    if args.broken_out and args._broken:
+        Path(args.broken_out).write_text(json.dumps(
+            sorted(args._broken, key=lambda b: b['sha256']), indent=1))
+        print(f"broken variants: {len(args._broken)} -> {args.broken_out}")
     if failed_tags:
         print(f"\nFAILED releases: {failed_tags}; re-run to resume")
     full = set(tags) == set(releases) and not failed_tags

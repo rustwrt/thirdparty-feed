@@ -148,6 +148,16 @@ class PackageFile:
     release_tag: str = ""
 
     @property
+    def github_name(self) -> str:
+        """Asset name as GitHub stores it: '~' is rewritten to '.' on upload
+        (verified 2026-12-24 pilot: 1,733 asset names contain '~', zero
+        collisions after rewriting).  Planning/sorting keeps asset_name so
+        release composition matches the frozen manifest; everything that
+        touches GitHub (upload filename, live listing, manifest asset_name,
+        redirect target) uses github_name."""
+        return self.asset_name.replace("~", ".")
+
+    @property
     def bucket(self) -> str:
         return "all" if self.architecture == "all" else self.architecture
 
@@ -158,7 +168,7 @@ class PackageFile:
     def github_url(self, repo: str = DEFAULT_REPO) -> str:
         return (
             f"https://github.com/{repo}/releases/download/"
-            f"{self.release_tag}/{urllib.parse.quote(self.asset_name)}"
+            f"{self.release_tag}/{urllib.parse.quote(self.github_name)}"
         )
 
     def manifest_entry(self, repo: str = DEFAULT_REPO) -> dict:
@@ -168,7 +178,7 @@ class PackageFile:
             "version": self.version,
             "architecture": self.architecture,
             "filename": self.filename,
-            "asset_name": self.asset_name,
+            "asset_name": self.github_name,
             "size": self.size,
             "sha256": self.sha256,
             "release_tag": self.release_tag,
@@ -434,8 +444,8 @@ def plan_diff(desired: list, live_assets: dict, previous: dict | None = None):
     """
     upload, skip = [], []
     for item in desired:
-        live_size = live_assets.get(item.asset_name)
-        prev = (previous or {}).get(item.asset_name)
+        live_size = live_assets.get(item.github_name)
+        prev = (previous or {}).get(item.github_name)
         prev_ok = (
             previous is None
             or (
@@ -449,7 +459,7 @@ def plan_diff(desired: list, live_assets: dict, previous: dict | None = None):
         else:
             upload.append(item)
     extra = sorted(name for name in live_assets if name.endswith(".ipk")
-                   and name not in {item.asset_name for item in desired})
+                   and name not in {item.github_name for item in desired})
     return upload, skip, extra
 
 
@@ -477,7 +487,7 @@ def build_manifest(files: dict, by_arch: dict, repo: str, generated_at: str,
                     "license": entry["license"],
                     "source_url": entry["source_url"],
                     "release_tag": variant.release_tag,
-                    "asset_name": variant.asset_name,
+                    "asset_name": variant.github_name,
                     "github_url": variant.github_url(repo),
                     "stanza": entry["stanza"],
                 }
@@ -534,18 +544,26 @@ def gh_release_exists(repo: str, tag: str) -> bool:
 def gh_list_assets(repo: str, tag: str) -> dict:
     """Live assets of one release: name -> size.  {} if no such release.
 
-    Uses the paginated assets endpoint (a release can hold ~950 assets,
-    more than one API page).
+    Resolves the release id first, then pages the assets endpoint
+    (a release holds up to ~950 assets, more than one API page; the
+    embedded .assets array of the release object is not paginated).
     """
     result = run_gh(
-        ["api", "--paginate",
-         f"repos/{repo}/releases/tags/{tag}",
-         "--jq", ".assets[] | [.name, (.size|tostring)] | @tsv"],
+        ["api", f"repos/{repo}/releases/tags/{tag}", "--jq", ".id"],
         check=False,
     )
     if result.returncode != 0:
         if "404" in (result.stderr or "") or "Not Found" in (result.stderr or ""):
             return {}
+        raise SyncError(f"cannot list assets of {tag}: {(result.stderr or '')[:300]}")
+    release_id = result.stdout.strip()
+    result = run_gh(
+        ["api", "--paginate",
+         f"repos/{repo}/releases/{release_id}/assets?per_page=100",
+         "--jq", ".[] | [.name, (.size|tostring)] | @tsv"],
+        check=False,
+    )
+    if result.returncode != 0:
         raise SyncError(f"cannot list assets of {tag}: {(result.stderr or '')[:300]}")
     assets = {}
     for line in result.stdout.splitlines():
@@ -590,20 +608,26 @@ def gh_upload(repo: str, tag: str, paths: list) -> None:
 # --------------------------------------------------------------------------
 
 def download_verified(item: PackageFile, cache_dir: Path) -> Path:
-    """Stream one .ipk to cache/<asset_name>, verifying size and SHA256."""
-    target = cache_dir / item.asset_name
+    """Stream one .ipk to cache/<github_name>, verifying size and SHA256.
+
+    Tries every arch URL that lists this variant (upstream 503s are
+    transient and per-arch paths fail independently), with backoff.
+    """
+    target = cache_dir / item.github_name
     if target.exists() and target.stat().st_size == item.size:
         digest = hashlib.sha256(target.read_bytes()).hexdigest()
         if digest == item.sha256:
             return target
         target.unlink(missing_ok=True)
+    urls = [item.source_urls[arch] for arch in sorted(item.source_urls)]
     last_error = None
-    for attempt in range(4):
+    for attempt in range(8):
+        url = urls[attempt % len(urls)]
         digest = hashlib.sha256()
         written = 0
         try:
             request = urllib.request.Request(
-                item.source_url, headers={"User-Agent": USER_AGENT})
+                url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(request, timeout=180) as response, \
                     open(target, "wb") as handle:
                 while True:
@@ -616,8 +640,8 @@ def download_verified(item: PackageFile, cache_dir: Path) -> Path:
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             last_error = error
             target.unlink(missing_ok=True)
-            if attempt < 3:
-                time.sleep(2**attempt * 3)
+            if attempt < 7:
+                time.sleep(min(60, 3 * 2**attempt))
             continue
         if written == item.size and digest.hexdigest() == item.sha256:
             return target
@@ -625,8 +649,8 @@ def download_verified(item: PackageFile, cache_dir: Path) -> Path:
             f"{item.filename}: downloaded {written} bytes sha256 "
             f"{digest.hexdigest()}, index says {item.size} / {item.sha256}")
         target.unlink(missing_ok=True)
-        if attempt < 3:
-            time.sleep(2**attempt * 3)
+        if attempt < 7:
+            time.sleep(min(60, 3 * 2**attempt))
     raise SyncError(f"download failed for {item.filename}: {last_error}")
 
 
@@ -669,16 +693,37 @@ def sync_release(tag: str, items: list, args, cache_dir: Path,
                     path.unlink(missing_ok=True)
         return len(batch)
 
-    if batches:
+    # A failed batch (upstream 503, gh hiccup) must not abort the release:
+    # finish the rest, then retry failed batches once.  Anything still
+    # failing is reported by the verify step below and a re-run resumes
+    # from live state.
+    pending = batches
+    for pass_no in (1, 2):
+        if not pending:
+            break
+        failed = []
         with concurrent.futures.ThreadPoolExecutor(
                 max_workers=args.upload_jobs) as pool:
-            for done in pool.map(do_batch, batches):
-                uploaded += done
-                print(f"[{tag}] uploaded {uploaded}/{len(upload)}", flush=True)
+            futures = {pool.submit(do_batch, batch): batch
+                       for batch in pending}
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    uploaded += future.result()
+                    print(f"[{tag}] uploaded {uploaded}/{len(upload)}",
+                          flush=True)
+                except Exception as error:  # noqa: BLE001 - report + retry
+                    failed.append(futures[future])
+                    print(f"[{tag}] batch failed (pass {pass_no}): {error}",
+                          flush=True)
+        pending = failed
+        if pending and pass_no == 1:
+            print(f"[{tag}] retrying {len(pending)} failed batches",
+                  flush=True)
+            time.sleep(30)
     # Verify live state after upload (count + every size).
     live_after = gh_list_assets(args.repo, tag)
-    missing = [item.asset_name for item in items
-               if live_after.get(item.asset_name) != item.size]
+    missing = [item.github_name for item in items
+               if live_after.get(item.github_name) != item.size]
     if args.limit:
         print(f"[{tag}] limit run: {len(missing)} desired still missing "
               "(expected)", flush=True)
@@ -715,7 +760,7 @@ def main(argv=None) -> int:
     parser.add_argument("--limit", type=int, default=0,
                         help="upload at most N files per release (pilot)")
     parser.add_argument("--batch-size", type=int, default=25)
-    parser.add_argument("--jobs", type=int, default=8,
+    parser.add_argument("--jobs", type=int, default=4,
                         help="parallel downloads per batch")
     parser.add_argument("--upload-jobs", type=int, default=3,
                         help="parallel gh upload batches")

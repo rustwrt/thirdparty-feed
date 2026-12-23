@@ -73,3 +73,7 @@ published; rustwrt-site is then pointed at the new manifest tag + sha256.
 
 Packages keep their upstream licenses; this repo only mirrors the files
 listed by the signed RustWRT thirdparty index.
+
+Note: GitHub rewrites `~` to `.` in release asset names (1,733 assets);
+the manifest `asset_name`/`github_url` already carry the rewritten name,
+while the public `Packages` index keeps the original `Filename`.

@@ -217,3 +217,23 @@ class ManifestTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GithubNameTest(unittest.TestCase):
+    def test_tilde_rewritten_to_dot(self):
+        indexes = {"x86_64": [
+            entry("foo", "foo_1.0~git1-r1_all.ipk", SHA_A)]}
+        files, by_arch, _ = s.collect_files(indexes, "https://x")
+        s.plan_releases(files, 950)
+        item = next(iter(files.values()))
+        self.assertEqual(item.asset_name, "foo_1.0~git1-r1_all.ipk")
+        self.assertEqual(item.github_name, "foo_1.0.git1-r1_all.ipk")
+        manifest = s.build_manifest(files, by_arch, s.DEFAULT_REPO, "t")
+        self.assertEqual(manifest["assets"][0]["asset_name"],
+                         "foo_1.0.git1-r1_all.ipk")
+        self.assertIn("foo_1.0.git1-r1_all.ipk",
+                      manifest["assets"][0]["github_url"])
+        # Live listing uses the sanitized name -> skip, not re-upload.
+        upload, skip, extra = s.plan_diff(
+            [item], {"foo_1.0.git1-r1_all.ipk": item.size})
+        self.assertEqual((len(upload), len(skip), extra), (0, 1, []))

@@ -1,0 +1,847 @@
+#!/usr/bin/env python3
+"""Mirror the RustWRT thirdparty .ipk feed to GitHub Releases (exact dedup).
+
+Source of truth is the signed index served at
+https://rustwrt.pages.dev/releases/25.12/packages/<arch>/thirdparty/Packages.gz
+for the 15 architectures that have a thirdparty index.  Every kept index
+entry is mirrored exactly once per distinct file variant:
+
+* A variant is identified by (Filename, SHA256sum).  Upstream rebuilds many
+  ``_all`` packages per arch, so one Filename can have several variants with
+  different bytes; each variant is uploaded once (never expanded per arch).
+* Arch-specific variants go to ``thirdparty-25.12-<arch>`` under their
+  original Filename.
+* ``_all`` variants go to ``thirdparty-25.12-all-part<N>`` (sorted by asset
+  name, chunked at --max-assets).  The variant serving the most arches
+  (tie-break: smallest sha256) keeps the original Filename; every other
+  variant is renamed ``<stem>__sha256-<12hex>.ipk`` so all variants coexist.
+  The public feed keeps the original Filename/Size/SHA256sum in Packages and
+  maps (arch, Filename) -> (release_tag, asset_name) via the manifest.
+* 27 packages are excluded entirely (see EXCLUDED_PACKAGES): 22 depend on
+  out-of-tree kernel modules RustWRT does not ship as thirdparty .ipk, plus
+  firewall / apfree-wifidog / luci-app-apfree-wifidog / luci-app-aw-bpf /
+  luci-app-natter whose dependencies are in that set.  Closure is verified:
+  no kept package may depend solely on excluded names.
+
+Downloads are streamed to a small cache, verified against Size+SHA256sum,
+uploaded in batches with ``gh release upload --clobber`` and evicted, so the
+cache never holds more than a few batches (the full mirror is ~21.9 GB).
+Re-running is incremental: an asset already live in the correct release with
+the correct size (and, when a previous manifest is available, the same
+sha256) is skipped.
+
+After every release verifies against the desired set, an immutable manifest
+release ``thirdparty-25.12-manifest-<yyyymmdd>-<hash8>`` is published with
+``thirdparty-manifest.json.gz``: the dedup asset list plus, per arch, every
+kept entry with its verbatim Packages stanza.  rustwrt-site pins that tag +
+the manifest sha256; the manifest is the commit point of a generation and is
+only published once all 21 asset releases are complete.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DEFAULT_REPO = "rustwrt/thirdparty-feed"
+DEFAULT_BASE_URL = "https://rustwrt.pages.dev/releases/25.12/packages"
+RELEASE_PREFIX = "thirdparty-25.12"
+USER_AGENT = "rustwrt-thirdparty-feed-sync/2.0"
+GITHUB_ASSET_LIMIT = 2 * 1024 * 1024 * 1024  # 2 GiB per release asset
+MANIFEST_ASSET = "thirdparty-manifest.json.gz"
+
+# The 15 architectures for which the thirdparty index exists (verified
+# 2026-12-23 against rustwrt.pages.dev; other arches have no thirdparty).
+ARCHES = [
+    "aarch64_cortex-a53",
+    "aarch64_cortex-a72",
+    "aarch64_cortex-a76",
+    "aarch64_generic",
+    "arm_arm1176jzf-s_vfp",
+    "arm_cortex-a15_neon-vfpv4",
+    "arm_cortex-a5_vfpv4",
+    "arm_cortex-a7_neon-vfpv4",
+    "arm_cortex-a9",
+    "arm_cortex-a9_vfpv3-d16",
+    "i386_pentium4",
+    "mips_24kc",
+    "mipsel_24kc",
+    "riscv64_generic",
+    "x86_64",
+]
+
+# Packages deliberately NOT mirrored (Khải's decision, 2026-12-23).
+# 22 depend on out-of-tree kernel modules / hardware paths that RustWRT does
+# not ship as thirdparty .ipk; mirroring the userland half would advertise
+# packages that cannot run.  The extra 5 depend (transitively) on that set:
+# firewall -> iptables/ip6tables-mod-fullconenat, apfree-wifidog -> aw-bpf,
+# luci-app-apfree-wifidog -> apfree-wifidog, luci-app-aw-bpf -> aw-bpf,
+# luci-app-natter -> natter.  Keep this list in sync with README.md and with
+# rustwrt-site's thirdparty filter.
+EXCLUDED_PACKAGES = frozenset(
+    {
+        # 22 out-of-tree-kmod packages
+        "aw-bpf",
+        "daed",
+        "daed-geoip",
+        "daed-geosite",
+        "daed-next",
+        "ip6tables-mod-fullconenat",
+        "iptables-mod-fullconenat",
+        "iptables-mod-wgobfs",
+        "luci-app-daed",
+        "luci-app-daed-next",
+        "luci-app-daede",
+        "luci-app-fan",
+        "luci-app-fullconenat",
+        "luci-app-gobinetmodem",
+        "luci-app-hypermodem",
+        "luci-app-modem",
+        "luci-app-oaf",
+        "luci-app-pcimodem",
+        "luci-app-spdmodem",
+        "luci-app-usbmodem",
+        "natflow-boot",
+        "natter",
+        # 5 unsatisfiable once the 22 above are excluded (closure-clean)
+        "apfree-wifidog",
+        "firewall",
+        "luci-app-apfree-wifidog",
+        "luci-app-aw-bpf",
+        "luci-app-natter",
+    }
+)
+
+
+class SyncError(RuntimeError):
+    pass
+
+
+@dataclass
+class PackageFile:
+    """One unique .ipk variant to mirror, keyed by (filename, sha256)."""
+
+    filename: str
+    package: str
+    version: str
+    architecture: str
+    size: int
+    sha256: str
+    license: str = ""
+    arches: set = field(default_factory=set)  # index arches listing this file
+    source_urls: dict = field(default_factory=dict)  # arch -> download URL
+    asset_name: str = ""  # name on GitHub (== filename unless renamed variant)
+    release_tag: str = ""
+
+    @property
+    def bucket(self) -> str:
+        return "all" if self.architecture == "all" else self.architecture
+
+    @property
+    def source_url(self) -> str:
+        return self.source_urls[sorted(self.source_urls)[0]]
+
+    def github_url(self, repo: str = DEFAULT_REPO) -> str:
+        return (
+            f"https://github.com/{repo}/releases/download/"
+            f"{self.release_tag}/{urllib.parse.quote(self.asset_name)}"
+        )
+
+    def manifest_entry(self, repo: str = DEFAULT_REPO) -> dict:
+        return {
+            "archs": sorted(self.arches),
+            "package": self.package,
+            "version": self.version,
+            "architecture": self.architecture,
+            "filename": self.filename,
+            "asset_name": self.asset_name,
+            "size": self.size,
+            "sha256": self.sha256,
+            "release_tag": self.release_tag,
+            "github_url": self.github_url(repo),
+            "source_url": self.source_url,
+            "license": self.license,
+        }
+
+
+# --------------------------------------------------------------------------
+# Index parsing
+# --------------------------------------------------------------------------
+
+def parse_packages_index(text: str) -> list:
+    """Parse a Debian/opkg Packages index into field dicts with raw stanza.
+
+    Each entry dict gains ``_stanza``: the verbatim stanza text (no trailing
+    blank line), so the site can rebuild Packages byte-for-byte.
+    """
+    entries = []
+    # Stanzas are separated by a truly empty line; a line holding one space
+    # is a Description continuation and must not split the stanza.
+    for block in re.split(r"\n\n+", text.strip("\n")):
+        block = block.strip("\n")
+        if not block.strip():
+            continue
+        current: dict = {}
+        last_key = None
+        for line in block.splitlines():
+            if line[:1] in (" ", "\t"):  # continuation of previous field
+                if last_key:
+                    current[last_key] += "\n" + line.strip()
+                continue
+            key, sep, value = line.partition(":")
+            if not sep:
+                raise SyncError(f"malformed index line: {line!r}")
+            last_key = key.strip()
+            current[last_key] = value.strip()
+        current["_stanza"] = block.strip("\n")
+        entries.append(current)
+    return entries
+
+
+def index_url(base_url: str, arch: str) -> str:
+    return f"{base_url.rstrip('/')}/{arch}/thirdparty/Packages.gz"
+
+
+def fetch_index(base_url: str, arch: str, opener=None) -> list:
+    url = index_url(base_url, arch)
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    open_fn = opener or urllib.request.urlopen
+    last_error = None
+    for attempt in range(3):
+        try:
+            with open_fn(request, timeout=60) as response:
+                raw = response.read()
+            return parse_packages_index(gzip.decompress(raw).decode("utf-8", "replace"))
+        except (urllib.error.URLError, TimeoutError, OSError, EOFError) as error:
+            last_error = error
+            if attempt < 2:
+                time.sleep(2**attempt * 2)
+    raise SyncError(f"cannot fetch index {url}: {last_error}")
+
+
+def _depends_alternatives(depends: str) -> list:
+    """'a (>= 1), b | c' -> [['a'], ['b', 'c']] (names only)."""
+    groups = []
+    for part in (depends or "").split(","):
+        names = []
+        for alt in part.split("|"):
+            name = re.sub(r"\(.*?\)", "", alt).strip().split(":")[0].strip()
+            if name:
+                names.append(name)
+        if names:
+            groups.append(names)
+    return groups
+
+
+def collect_files(indexes: dict, base_url: str, excluded=EXCLUDED_PACKAGES):
+    """Merge per-arch indexes into exact-dedup variants + per-arch entries.
+
+    Returns (files, by_arch, stats): files keyed by (filename, sha256);
+    by_arch[arch] is the kept entry list (with stanza + variant reference)
+    in index order; stats[arch] counts entries/excluded/bytes.
+    Raises SyncError on unsafe entries, foreign-arch stanzas, or a kept
+    package depending solely on excluded names (closure).
+    """
+    files: dict = {}
+    by_arch: dict = {}
+    stats = {}
+    for arch in sorted(indexes):
+        entries = indexes[arch]
+        arch_stats = {"entries": len(entries), "excluded": 0, "bytes": 0}
+        kept = []
+        for entry in entries:
+            package = entry.get("Package", "")
+            if package in excluded:
+                arch_stats["excluded"] += 1
+                continue
+            filename = entry.get("Filename", "")
+            sha256 = (entry.get("SHA256sum") or entry.get("SHA256") or "").lower()
+            architecture = entry.get("Architecture", "")
+            try:
+                size = int(entry.get("Size", ""))
+            except ValueError:
+                size = -1
+            if (
+                not package
+                or not filename
+                or filename != os.path.basename(filename)
+                or not filename.endswith(".ipk")
+                or len(sha256) != 64
+                or size < 0
+            ):
+                raise SyncError(
+                    f"{arch}: index entry for {package!r} lacks a safe "
+                    f"Filename/Size/SHA256sum ({filename!r}, {size}, {sha256!r})"
+                )
+            if architecture not in (arch, "all"):
+                raise SyncError(
+                    f"{arch}: {package} has foreign Architecture "
+                    f"{architecture!r}; refusing to mirror it into this index"
+                )
+            if size >= GITHUB_ASSET_LIMIT:
+                raise SyncError(
+                    f"{filename} is {size} bytes, over the GitHub release "
+                    "asset limit; it cannot be mirrored as one asset"
+                )
+            for names in _depends_alternatives(entry.get("Depends", "")):
+                if all(name in excluded for name in names):
+                    raise SyncError(
+                        f"{arch}: kept package {package} depends solely on "
+                        f"excluded {names}; exclude it too or fix the list"
+                    )
+            arch_stats["bytes"] += size
+            source_url = (
+                filename
+                if filename.startswith(("http://", "https://"))
+                else f"{base_url.rstrip('/')}/{arch}/thirdparty/"
+                + urllib.parse.quote(filename)
+            )
+            key = (filename, sha256)
+            existing = files.get(key)
+            if existing is None:
+                existing = PackageFile(
+                    filename=filename,
+                    package=package,
+                    version=entry.get("Version", ""),
+                    architecture=architecture,
+                    size=size,
+                    sha256=sha256,
+                    license=entry.get("License", ""),
+                )
+                files[key] = existing
+            elif existing.size != size:
+                raise SyncError(
+                    f"{filename}: same sha256 but sizes {existing.size} and "
+                    f"{size} in different indexes; index is inconsistent"
+                )
+            existing.arches.add(arch)
+            existing.source_urls.setdefault(arch, source_url)
+            kept.append(
+                {
+                    "arch": arch,
+                    "package": package,
+                    "version": entry.get("Version", ""),
+                    "architecture": architecture,
+                    "filename": filename,
+                    "size": size,
+                    "sha256": sha256,
+                    "license": entry.get("License", ""),
+                    "source_url": source_url,
+                    "stanza": entry.get("_stanza", ""),
+                    "_variant": existing,
+                }
+            )
+        by_arch[arch] = kept
+        stats[arch] = arch_stats
+    assign_asset_names(files)
+    return files, by_arch, stats
+
+
+def assign_asset_names(files: dict) -> None:
+    """Canonical variant keeps Filename; others get __sha256-<12hex>.
+
+    Canonical = variant serving the most arches, tie-break smallest sha256.
+    Asset names must be globally unique.
+    """
+    by_name: dict = {}
+    for item in files.values():
+        by_name.setdefault(item.filename, []).append(item)
+    seen = {}
+    for filename, variants in by_name.items():
+        canonical = sorted(variants, key=lambda v: (-len(v.arches), v.sha256))[0]
+        for item in variants:
+            if item is canonical:
+                item.asset_name = filename
+            else:
+                stem = filename[: -len(".ipk")]
+                item.asset_name = f"{stem}__sha256-{item.sha256[:12]}.ipk"
+            if item.asset_name in seen:
+                raise SyncError(f"asset name collision: {item.asset_name}")
+            seen[item.asset_name] = item
+
+
+# --------------------------------------------------------------------------
+# Bucket / release planning
+# --------------------------------------------------------------------------
+
+def bucket_files(files: dict) -> dict:
+    """Group variants by bucket: 'all' or the owning arch (each once)."""
+    buckets: dict = {}
+    for item in files.values():
+        buckets.setdefault(item.bucket, []).append(item)
+    for items in buckets.values():
+        items.sort(key=lambda item: item.asset_name)
+    return buckets
+
+
+def part_tag(bucket: str, part: int) -> str:
+    if bucket == "all":
+        return f"{RELEASE_PREFIX}-all-part{part}"
+    base = f"{RELEASE_PREFIX}-{bucket}"
+    return base if part == 1 else f"{base}-part{part}"
+
+
+def assign_parts(bucket: str, items: list, max_assets: int) -> dict:
+    """Map asset_name -> release tag: sorted by asset name, chunked.
+
+    Deterministic for a frozen index (manifest v2, 2026-12-23): the 'all'
+    bucket yields all-part1..6 of 950/950/950/950/950/469 assets.
+    """
+    if max_assets < 1:
+        raise SyncError("--max-assets must be at least 1")
+    ordered = sorted(items, key=lambda item: item.asset_name)
+    assignment = {}
+    for index, item in enumerate(ordered):
+        assignment[item.asset_name] = part_tag(bucket, index // max_assets + 1)
+    return assignment
+
+
+def plan_releases(files: dict, max_assets: int = 950) -> dict:
+    """Assign release_tag on every variant; return tag -> [variants]."""
+    releases: dict = {}
+    for bucket, items in bucket_files(files).items():
+        assignment = assign_parts(bucket, items, max_assets)
+        for item in items:
+            item.release_tag = assignment[item.asset_name]
+            releases.setdefault(item.release_tag, []).append(item)
+    for items in releases.values():
+        items.sort(key=lambda item: item.asset_name)
+    return releases
+
+
+def plan_diff(desired: list, live_assets: dict, previous: dict | None = None):
+    """Decide uploads/skips for one release.
+
+    desired: [PackageFile] for this tag.  live_assets: name -> size actually
+    on GitHub in this tag.  previous: asset_name -> manifest entry from the
+    last published manifest (optional).  Skip only when the asset is live
+    with the exact size and, if a previous manifest exists, it records the
+    same sha256 for that asset name in this tag.
+    """
+    upload, skip = [], []
+    for item in desired:
+        live_size = live_assets.get(item.asset_name)
+        prev = (previous or {}).get(item.asset_name)
+        prev_ok = (
+            previous is None
+            or (
+                prev is not None
+                and (prev.get("sha256") or "").lower() == item.sha256
+                and prev.get("release_tag") == item.release_tag
+            )
+        )
+        if live_size == item.size and prev_ok:
+            skip.append(item)
+        else:
+            upload.append(item)
+    extra = sorted(name for name in live_assets if name.endswith(".ipk")
+                   and name not in {item.asset_name for item in desired})
+    return upload, skip, extra
+
+
+# --------------------------------------------------------------------------
+# Manifest
+# --------------------------------------------------------------------------
+
+def build_manifest(files: dict, by_arch: dict, repo: str, generated_at: str,
+                   state_time: str = "") -> dict:
+    assets = [item.manifest_entry(repo) for item in
+              sorted(files.values(), key=lambda i: (i.release_tag, i.asset_name))]
+    entries = {}
+    for arch in sorted(by_arch):
+        entries[arch] = []
+        for entry in by_arch[arch]:
+            variant = entry["_variant"]
+            entries[arch].append(
+                {
+                    "package": entry["package"],
+                    "version": entry["version"],
+                    "architecture": entry["architecture"],
+                    "filename": entry["filename"],
+                    "size": entry["size"],
+                    "sha256": entry["sha256"],
+                    "license": entry["license"],
+                    "source_url": entry["source_url"],
+                    "release_tag": variant.release_tag,
+                    "asset_name": variant.asset_name,
+                    "github_url": variant.github_url(repo),
+                    "stanza": entry["stanza"],
+                }
+            )
+    return {
+        "schema": 1,
+        "series": "25.12",
+        "repo": repo,
+        "generated_at": generated_at,
+        "state_time": state_time,
+        "excluded_packages": sorted(EXCLUDED_PACKAGES),
+        "asset_count": len(assets),
+        "total_bytes": sum(item.size for item in files.values()),
+        "entry_count": sum(len(v) for v in entries.values()),
+        "assets": assets,
+        "entries_by_arch": entries,
+    }
+
+
+def manifest_gzip_bytes(manifest: dict) -> bytes:
+    raw = json.dumps(manifest, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    buffer = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buffer, mtime=0,
+                       compresslevel=9) as handle:
+        handle.write(raw)
+    return buffer.getvalue()
+
+
+def manifest_tag(manifest_gz: bytes, date: str) -> str:
+    digest = hashlib.sha256(manifest_gz).hexdigest()
+    return f"{RELEASE_PREFIX}-manifest-{date}-{digest[:8]}", digest
+
+
+# --------------------------------------------------------------------------
+# gh CLI helpers
+# --------------------------------------------------------------------------
+
+def run_gh(args: list, *, check: bool = True) -> subprocess.CompletedProcess:
+    result = subprocess.run(
+        ["gh", *args], capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+    )
+    if check and result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[:500]
+        raise SyncError(f"gh {' '.join(args[:3])}... failed: {detail}")
+    return result
+
+
+def gh_release_exists(repo: str, tag: str) -> bool:
+    return run_gh(["release", "view", tag, "--repo", repo], check=False).returncode == 0
+
+
+def gh_list_assets(repo: str, tag: str) -> dict:
+    """Live assets of one release: name -> size.  {} if no such release.
+
+    Uses the paginated assets endpoint (a release can hold ~950 assets,
+    more than one API page).
+    """
+    result = run_gh(
+        ["api", "--paginate",
+         f"repos/{repo}/releases/tags/{tag}",
+         "--jq", ".assets[] | [.name, (.size|tostring)] | @tsv"],
+        check=False,
+    )
+    if result.returncode != 0:
+        if "404" in (result.stderr or "") or "Not Found" in (result.stderr or ""):
+            return {}
+        raise SyncError(f"cannot list assets of {tag}: {(result.stderr or '')[:300]}")
+    assets = {}
+    for line in result.stdout.splitlines():
+        name, _, size = line.partition("\t")
+        if name:
+            assets[name] = int(size or 0)
+    return assets
+
+
+def gh_ensure_release(repo: str, tag: str, notes: str) -> None:
+    if gh_release_exists(repo, tag):
+        return
+    result = run_gh(
+        ["release", "create", tag, "--repo", repo,
+         "--title", f"thirdparty 25.12 - {tag.removeprefix(RELEASE_PREFIX + '-')}",
+         "--notes", notes],
+        check=False,
+    )
+    if result.returncode != 0 and not gh_release_exists(repo, tag):
+        raise SyncError(
+            f"cannot create release {tag}: {(result.stderr or '')[:300]}")
+
+
+def gh_upload(repo: str, tag: str, paths: list) -> None:
+    last_error = None
+    for attempt in range(4):
+        result = run_gh(
+            ["release", "upload", tag, "--repo", repo, "--clobber",
+             *[str(path) for path in paths]],
+            check=False,
+        )
+        if result.returncode == 0:
+            return
+        last_error = (result.stderr or result.stdout or "").strip()[:500]
+        if attempt < 3:
+            time.sleep(10 * (attempt + 1))
+    raise SyncError(f"upload to {tag} failed after retries: {last_error}")
+
+
+# --------------------------------------------------------------------------
+# Download + sync one release
+# --------------------------------------------------------------------------
+
+def download_verified(item: PackageFile, cache_dir: Path) -> Path:
+    """Stream one .ipk to cache/<asset_name>, verifying size and SHA256."""
+    target = cache_dir / item.asset_name
+    if target.exists() and target.stat().st_size == item.size:
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        if digest == item.sha256:
+            return target
+        target.unlink(missing_ok=True)
+    last_error = None
+    for attempt in range(4):
+        digest = hashlib.sha256()
+        written = 0
+        try:
+            request = urllib.request.Request(
+                item.source_url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(request, timeout=180) as response, \
+                    open(target, "wb") as handle:
+                while True:
+                    chunk = response.read(1024 * 256)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    digest.update(chunk)
+                    written += len(chunk)
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            last_error = error
+            target.unlink(missing_ok=True)
+            if attempt < 3:
+                time.sleep(2**attempt * 3)
+            continue
+        if written == item.size and digest.hexdigest() == item.sha256:
+            return target
+        last_error = SyncError(
+            f"{item.filename}: downloaded {written} bytes sha256 "
+            f"{digest.hexdigest()}, index says {item.size} / {item.sha256}")
+        target.unlink(missing_ok=True)
+        if attempt < 3:
+            time.sleep(2**attempt * 3)
+    raise SyncError(f"download failed for {item.filename}: {last_error}")
+
+
+def sync_release(tag: str, items: list, args, cache_dir: Path,
+                 previous: dict | None = None) -> dict:
+    live = gh_list_assets(args.repo, tag)
+    upload, skip, extra = plan_diff(items, live, previous)
+    if args.limit:
+        upload = upload[: args.limit]
+    total = sum(item.size for item in items)
+    print(f"[{tag}] desired={len(items)} ({total / 1e9:.3f} GB) "
+          f"skip={len(skip)} upload={len(upload)} extra={len(extra)}",
+          flush=True)
+    if extra:
+        print(f"[{tag}] WARNING extra live .ipk not desired: {extra[:10]}",
+              flush=True)
+    if not items:
+        raise SyncError(f"[{tag}] desired set is empty; refusing to sync")
+    gh_ensure_release(
+        args.repo, tag,
+        "Mirror of kiddin9/thirdparty .ipk files listed by the signed "
+        "rustwrt.pages.dev index (exact dedup; renamed variants carry "
+        "__sha256-<12hex>). See README.md and the manifest release. "
+        "Packages keep their upstream licenses.")
+    uploaded = 0
+    batches = [upload[i:i + args.batch_size]
+               for i in range(0, len(upload), args.batch_size)]
+
+    def do_batch(batch):
+        paths = []
+        try:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=args.jobs) as pool:
+                paths = list(pool.map(
+                    lambda item: download_verified(item, cache_dir), batch))
+            gh_upload(args.repo, tag, paths)
+        finally:
+            if not args.keep_cache:
+                for path in paths:
+                    path.unlink(missing_ok=True)
+        return len(batch)
+
+    if batches:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=args.upload_jobs) as pool:
+            for done in pool.map(do_batch, batches):
+                uploaded += done
+                print(f"[{tag}] uploaded {uploaded}/{len(upload)}", flush=True)
+    # Verify live state after upload (count + every size).
+    live_after = gh_list_assets(args.repo, tag)
+    missing = [item.asset_name for item in items
+               if live_after.get(item.asset_name) != item.size]
+    if args.limit:
+        print(f"[{tag}] limit run: {len(missing)} desired still missing "
+              "(expected)", flush=True)
+    elif missing:
+        raise SyncError(
+            f"[{tag}] verify failed: {len(missing)} assets missing/wrong "
+            f"size, first: {missing[:10]}")
+    else:
+        print(f"[{tag}] VERIFIED {len(items)} assets "
+              f"{sum(i.size for i in items)} bytes", flush=True)
+    return {"tag": tag, "desired": len(items), "skipped": len(skip),
+            "uploaded": uploaded, "extra": len(extra),
+            "bytes": total, "missing": len(missing)}
+
+
+def format_gb(byte_count: int) -> str:
+    return f"{byte_count / 1e9:.3f} GB"
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--repo", default=DEFAULT_REPO)
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument("--arch", action="append", default=[],
+                        help="arch to include (repeatable/comma-separated); "
+                             "default: all 15. Partial arch sets change "
+                             "canonical variants; use only for dry-run.")
+    parser.add_argument("--tag", action="append", default=[],
+                        help="only sync these release tags (repeatable)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="fetch indexes and print the plan; no gh writes")
+    parser.add_argument("--verify-only", action="store_true",
+                        help="compare live releases with the plan; no writes")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="upload at most N files per release (pilot)")
+    parser.add_argument("--batch-size", type=int, default=25)
+    parser.add_argument("--jobs", type=int, default=8,
+                        help="parallel downloads per batch")
+    parser.add_argument("--upload-jobs", type=int, default=3,
+                        help="parallel gh upload batches")
+    parser.add_argument("--max-assets", type=int, default=950,
+                        help="max .ipk assets per release")
+    parser.add_argument("--cache-dir", default=".sync-cache")
+    parser.add_argument("--keep-cache", action="store_true")
+    parser.add_argument("--manifest-out",
+                        help="also write thirdparty-manifest.json.gz here")
+    parser.add_argument("--state-time", default="",
+                        help="feed state-time the indexes came from")
+    parser.add_argument("--no-manifest-publish", action="store_true",
+                        help="do not publish the manifest release at the end")
+    args = parser.parse_args(argv)
+
+    arches = []
+    for value in args.arch:
+        arches.extend(part.strip() for part in value.split(",") if part.strip())
+    arches = arches or list(ARCHES)
+    unknown = [arch for arch in arches if arch not in ARCHES]
+    if unknown:
+        parser.error(f"unknown arch(es): {unknown}; known: {ARCHES}")
+    if arches != ARCHES and not args.dry_run:
+        parser.error("partial --arch changes canonical variants; "
+                     "refusing to sync a subset of arches")
+
+    indexes = {}
+    for arch in arches:
+        indexes[arch] = fetch_index(args.base_url, arch)
+        print(f"index {arch}: {len(indexes[arch])} entries", flush=True)
+    files, by_arch, stats = collect_files(indexes, args.base_url)
+    releases = plan_releases(files, args.max_assets)
+
+    print("\nper-arch (index entries, excluded, kept):")
+    for arch in arches:
+        entry = stats[arch]
+        print(f"  {arch:28s} entries={entry['entries']:5d} "
+              f"excluded={entry['excluded']:3d} kept={len(by_arch[arch]):5d}")
+    renamed = sum(1 for item in files.values()
+                  if item.asset_name != item.filename)
+    total_bytes = sum(item.size for item in files.values())
+    print(f"\nkept entries: {sum(len(v) for v in by_arch.values())}  "
+          f"unique variants/assets: {len(files)}  renamed: {renamed}  "
+          f"{format_gb(total_bytes)} ({total_bytes} bytes)")
+    print("releases:")
+    for tag in sorted(releases):
+        items = releases[tag]
+        print(f"  {tag:42s} assets={len(items):5d} "
+              f"{format_gb(sum(i.size for i in items))}")
+
+    generated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    manifest = build_manifest(files, by_arch, args.repo, generated_at,
+                              args.state_time)
+    manifest_gz = manifest_gzip_bytes(manifest)
+    date = time.strftime("%Y%m%d", time.gmtime())
+    mtag, msha = manifest_tag(manifest_gz, date)
+    print(f"\nmanifest: {len(manifest_gz)} bytes gz sha256={msha}")
+    print(f"manifest release tag (on publish): {mtag}")
+    if args.manifest_out:
+        Path(args.manifest_out).write_bytes(manifest_gz)
+        print(f"manifest written to {args.manifest_out}")
+    if args.dry_run:
+        return 0
+
+    tags = sorted(releases)
+    if args.tag:
+        wanted = set()
+        for value in args.tag:
+            wanted.update(part.strip() for part in value.split(",") if part.strip())
+        unknown_tags = wanted - set(tags)
+        if unknown_tags:
+            parser.error(f"unknown tag(s): {sorted(unknown_tags)}")
+        tags = [tag for tag in tags if tag in wanted]
+
+    cache_dir = Path(args.cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.verify_only:
+        bad = 0
+        for tag in tags:
+            live = gh_list_assets(args.repo, tag)
+            upload, skip, extra = plan_diff(releases[tag], live)
+            print(f"[{tag}] live={len(live)} ok={len(skip)} "
+                  f"missing={len(upload)} extra={len(extra)}", flush=True)
+            bad += len(upload) + len(extra)
+        print("VERIFY-ONLY", "OK" if bad == 0 else f"INCOMPLETE bad={bad}")
+        return 0 if bad == 0 else 1
+
+    results = []
+    for tag in tags:
+        results.append(sync_release(tag, releases[tag], args, cache_dir))
+    print("\nsummary:")
+    for result in results:
+        print(f"  {result['tag']:42s} desired={result['desired']} "
+              f"uploaded={result['uploaded']} skipped={result['skipped']} "
+              f"extra={result['extra']}")
+
+    full = set(tags) == set(releases)
+    if full and not args.limit and not args.no_manifest_publish:
+        # Manifest is the commit point: publish only after every release
+        # verified above.  Re-verify all tags cheaply before publishing.
+        for tag in sorted(releases):
+            live = gh_list_assets(args.repo, tag)
+            upload, _skip, extra = plan_diff(releases[tag], live)
+            if upload or extra:
+                raise SyncError(
+                    f"[{tag}] pre-manifest verify failed: "
+                    f"missing={len(upload)} extra={len(extra)}")
+        manifest_path = cache_dir / MANIFEST_ASSET
+        manifest_path.write_bytes(manifest_gz)
+        gh_ensure_release(
+            args.repo, mtag,
+            "Immutable thirdparty manifest (schema 1): dedup asset list + "
+            "per-arch entries with verbatim Packages stanzas. "
+            f"sha256({MANIFEST_ASSET})={msha}. rustwrt-site pins this tag "
+            "and hash; do not edit or delete this release.")
+        gh_upload(args.repo, mtag, [manifest_path])
+        print(f"\nMANIFEST PUBLISHED {mtag} {MANIFEST_ASSET} sha256={msha}")
+    elif not full:
+        print("\npartial tag set: manifest NOT published")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except SyncError as error:
+        print(f"error: {error}", file=sys.stderr)
+        raise SystemExit(1)

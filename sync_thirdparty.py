@@ -686,7 +686,7 @@ def download_verified(item: PackageFile, cache_dir: Path) -> Path:
         except urllib.error.HTTPError as error:
             last_error = error
             target.unlink(missing_ok=True)
-            if error.code == 404:
+            if error.code in (404, 520):
                 # Upstream rotated the file away; retrying the same URL
                 # only wastes minutes.  Try the next arch URL, then give
                 # up so a delta run against a fresh index can heal it.
@@ -781,7 +781,7 @@ def sync_release(tag: str, items: list, args, cache_dir: Path,
                     for item, error in failures:
                         print(f"[{tag}] item failed (pass {pass_no}): "
                               f"{item.filename}: {error}", flush=True)
-                        if '404' in str(error) or 'downloaded' in str(error):
+                        if '404' in str(error) or '520' in str(error) or 'downloaded' in str(error):
                             args._broken.append({
                                 'package': item.package,
                                 'filename': item.filename,

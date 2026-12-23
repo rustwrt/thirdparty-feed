@@ -641,7 +641,7 @@ def download_verified(item: PackageFile, cache_dir: Path) -> Path:
             last_error = error
             target.unlink(missing_ok=True)
             if attempt < 7:
-                time.sleep(min(60, 3 * 2**attempt))
+                time.sleep(min(120, 5 * 2**attempt))
             continue
         if written == item.size and digest.hexdigest() == item.sha256:
             return target
@@ -650,7 +650,7 @@ def download_verified(item: PackageFile, cache_dir: Path) -> Path:
             f"{digest.hexdigest()}, index says {item.size} / {item.sha256}")
         target.unlink(missing_ok=True)
         if attempt < 7:
-            time.sleep(min(60, 3 * 2**attempt))
+            time.sleep(min(120, 5 * 2**attempt))
     raise SyncError(f"download failed for {item.filename}: {last_error}")
 
 
@@ -760,9 +760,9 @@ def main(argv=None) -> int:
     parser.add_argument("--limit", type=int, default=0,
                         help="upload at most N files per release (pilot)")
     parser.add_argument("--batch-size", type=int, default=25)
-    parser.add_argument("--jobs", type=int, default=4,
+    parser.add_argument("--jobs", type=int, default=2,
                         help="parallel downloads per batch")
-    parser.add_argument("--upload-jobs", type=int, default=3,
+    parser.add_argument("--upload-jobs", type=int, default=2,
                         help="parallel gh upload batches")
     parser.add_argument("--max-assets", type=int, default=950,
                         help="max .ipk assets per release")
@@ -849,16 +849,25 @@ def main(argv=None) -> int:
         print("VERIFY-ONLY", "OK" if bad == 0 else f"INCOMPLETE bad={bad}")
         return 0 if bad == 0 else 1
 
-    results = []
+    results, failed_tags = [], []
     for tag in tags:
-        results.append(sync_release(tag, releases[tag], args, cache_dir))
+        try:
+            results.append(sync_release(tag, releases[tag], args, cache_dir))
+        except SyncError as error:
+            # One release failing (e.g. upstream 503 rate limit) must not
+            # stop the remaining releases; a re-run resumes from live
+            # state and the manifest is only published when all verify.
+            failed_tags.append(tag)
+            print(f"[{tag}] FAILED: {error}", flush=True)
     print("\nsummary:")
     for result in results:
         print(f"  {result['tag']:42s} desired={result['desired']} "
               f"uploaded={result['uploaded']} skipped={result['skipped']} "
               f"extra={result['extra']}")
 
-    full = set(tags) == set(releases)
+    if failed_tags:
+        print(f"\nFAILED releases: {failed_tags}; re-run to resume")
+    full = set(tags) == set(releases) and not failed_tags
     if full and not args.limit and not args.no_manifest_publish:
         # Manifest is the commit point: publish only after every release
         # verified above.  Re-verify all tags cheaply before publishing.
@@ -881,7 +890,7 @@ def main(argv=None) -> int:
         print(f"\nMANIFEST PUBLISHED {mtag} {MANIFEST_ASSET} sha256={msha}")
     elif not full:
         print("\npartial tag set: manifest NOT published")
-    return 0
+    return 1 if failed_tags else 0
 
 
 if __name__ == "__main__":

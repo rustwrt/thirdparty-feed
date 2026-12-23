@@ -708,8 +708,8 @@ def download_verified(item: PackageFile, cache_dir: Path) -> Path:
             f"{item.filename}: downloaded {written} bytes sha256 "
             f"{digest.hexdigest()}, index says {item.size} / {item.sha256}")
         target.unlink(missing_ok=True)
-        if attempt < 7:
-            time.sleep(min(120, 5 * 2**attempt))
+        if attempt >= len(urls) - 1:
+            break
     raise SyncError(f"download failed for {item.filename}: {last_error}")
 
 
@@ -781,7 +781,7 @@ def sync_release(tag: str, items: list, args, cache_dir: Path,
                     for item, error in failures:
                         print(f"[{tag}] item failed (pass {pass_no}): "
                               f"{item.filename}: {error}", flush=True)
-                        if '404' in str(error):
+                        if '404' in str(error) or 'downloaded' in str(error):
                             args._broken.append({
                                 'package': item.package,
                                 'filename': item.filename,

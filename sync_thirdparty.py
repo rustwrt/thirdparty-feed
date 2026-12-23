@@ -614,6 +614,10 @@ def gh_upload(repo: str, tag: str, paths: list) -> None:
     raise SyncError(f"upload to {tag} failed after retries: {last_error}")
 
 
+def gh_delete_asset(repo: str, tag: str, name: str) -> None:
+    run_gh(["release", "delete-asset", tag, name, "--repo", repo, "--yes"])
+
+
 # --------------------------------------------------------------------------
 # Download + sync one release
 # --------------------------------------------------------------------------
@@ -649,6 +653,19 @@ def download_verified(item: PackageFile, cache_dir: Path) -> Path:
                     handle.write(chunk)
                     digest.update(chunk)
                     written += len(chunk)
+        except urllib.error.HTTPError as error:
+            last_error = error
+            target.unlink(missing_ok=True)
+            if error.code == 404:
+                # Upstream rotated the file away; retrying the same URL
+                # only wastes minutes.  Try the next arch URL, then give
+                # up so a delta run against a fresh index can heal it.
+                if attempt >= len(urls) - 1:
+                    break
+                continue
+            if attempt < 7:
+                time.sleep(min(120, 5 * 2**attempt))
+            continue
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             last_error = error
             target.unlink(missing_ok=True)
@@ -746,6 +763,14 @@ def sync_release(tag: str, items: list, args, cache_dir: Path,
     else:
         print(f"[{tag}] VERIFIED {len(items)} assets "
               f"{sum(i.size for i in items)} bytes", flush=True)
+    if extra and args.prune_extra and not args.limit and not missing:
+        # Assets from a previous generation (upstream rotated versions
+        # while the mirror was uploading).  Only prune once every desired
+        # asset is live, so the release is never left incomplete.
+        for name in extra:
+            gh_delete_asset(args.repo, tag, name)
+        print(f"[{tag}] pruned {len(extra)} extra assets", flush=True)
+        extra = []
     return {"tag": tag, "desired": len(items), "skipped": len(skip),
             "uploaded": uploaded, "extra": len(extra),
             "bytes": total, "missing": len(missing)}
@@ -784,6 +809,9 @@ def main(argv=None) -> int:
                         help="also write thirdparty-manifest.json.gz here")
     parser.add_argument("--state-time", default="",
                         help="feed state-time the indexes came from")
+    parser.add_argument("--prune-extra", action="store_true",
+                        help="delete live .ipk assets not in the desired "
+                             "set (previous generation) after verify")
     parser.add_argument("--no-manifest-publish", action="store_true",
                         help="do not publish the manifest release at the end")
     args = parser.parse_args(argv)

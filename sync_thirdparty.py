@@ -144,6 +144,7 @@ class PackageFile:
     license: str = ""
     arches: set = field(default_factory=set)  # index arches listing this file
     source_urls: dict = field(default_factory=dict)  # arch -> download URL
+    download_urls: dict = field(default_factory=dict)  # arch -> direct URL
     asset_name: str = ""  # name on GitHub (== filename unless renamed variant)
     release_tag: str = ""
 
@@ -231,15 +232,15 @@ def fetch_index(base_url: str, arch: str, opener=None) -> list:
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     open_fn = opener or urllib.request.urlopen
     last_error = None
-    for attempt in range(3):
+    for attempt in range(6):
         try:
             with open_fn(request, timeout=60) as response:
                 raw = response.read()
             return parse_packages_index(gzip.decompress(raw).decode("utf-8", "replace"))
         except (urllib.error.URLError, TimeoutError, OSError, EOFError) as error:
             last_error = error
-            if attempt < 2:
-                time.sleep(2**attempt * 2)
+            if attempt < 5:
+                time.sleep(min(60, 2**attempt * 3))
     raise SyncError(f"cannot fetch index {url}: {last_error}")
 
 
@@ -340,6 +341,16 @@ def collect_files(indexes: dict, base_url: str, excluded=EXCLUDED_PACKAGES):
                 )
             existing.arches.add(arch)
             existing.source_urls.setdefault(arch, source_url)
+            # Download straight from the file host: one less redirect and
+            # no dependence on the pages.dev edge under bulk load.  The
+            # manifest keeps the public source_url.
+            if base_url.rstrip('/') == DEFAULT_BASE_URL:
+                existing.download_urls.setdefault(
+                    arch,
+                    'https://dl.openwrt.ai/releases/25.12/packages/'
+                    f'{arch}/kiddin9/' + urllib.parse.quote(filename))
+            else:
+                existing.download_urls.setdefault(arch, source_url)
             kept.append(
                 {
                     "arch": arch,
@@ -619,7 +630,8 @@ def download_verified(item: PackageFile, cache_dir: Path) -> Path:
         if digest == item.sha256:
             return target
         target.unlink(missing_ok=True)
-    urls = [item.source_urls[arch] for arch in sorted(item.source_urls)]
+    urls = [item.download_urls.get(arch, item.source_urls[arch])
+            for arch in sorted(item.source_urls)]
     last_error = None
     for attempt in range(8):
         url = urls[attempt % len(urls)]
@@ -788,8 +800,11 @@ def main(argv=None) -> int:
                      "refusing to sync a subset of arches")
 
     indexes = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        fetched = dict(zip(arches, pool.map(
+            lambda arch: fetch_index(args.base_url, arch), arches)))
     for arch in arches:
-        indexes[arch] = fetch_index(args.base_url, arch)
+        indexes[arch] = fetched[arch]
         print(f"index {arch}: {len(indexes[arch])} entries", flush=True)
     files, by_arch, stats = collect_files(indexes, args.base_url)
     releases = plan_releases(files, args.max_assets)

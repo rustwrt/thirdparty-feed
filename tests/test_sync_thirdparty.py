@@ -109,12 +109,26 @@ class CollectTest(unittest.TestCase):
         self.assertEqual([i.package for i in files.values()], ["ok"])
         self.assertEqual(stats["x86_64"]["excluded"], 1)
 
-    def test_kept_depending_solely_on_excluded_raises(self):
+    def test_kept_depending_solely_on_excluded_cascades(self):
+        # Dependents of excluded/broken packages are dropped too, so the
+        # published index never advertises an uninstallable package.
         indexes = {"x86_64": [
             entry("bad", "bad_1_all.ipk", SHA_A, depends="libc, natter"),
+            entry("ok", "ok_1_all.ipk", SHA_B),
         ]}
-        with self.assertRaises(s.SyncError):
-            s.collect_files(indexes, "https://x")
+        files, by_arch, _ = s.collect_files(indexes, "https://x")
+        self.assertEqual([i.package for i in files.values()], ["ok"])
+        self.assertEqual(len(by_arch["x86_64"]), 1)
+
+    def test_broken_variant_exclusion_cascades(self):
+        indexes = {"x86_64": [
+            entry("gone", "gone_1_all.ipk", SHA_A),
+            entry("dep", "dep_1_all.ipk", SHA_B, depends="libc, gone"),
+            entry("ok", "ok_1_all.ipk", SHA_C),
+        ]}
+        files, by_arch, _ = s.collect_files(
+            indexes, "https://x", excluded_shas=frozenset({SHA_A}))
+        self.assertEqual([i.package for i in files.values()], ["ok"])
 
     def test_depends_alternative_saves_closure(self):
         indexes = {"x86_64": [

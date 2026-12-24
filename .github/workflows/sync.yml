@@ -1,0 +1,49 @@
+name: Sync thirdparty mirror
+
+on:
+  workflow_dispatch:
+    inputs:
+      exclude_broken:
+        description: "Exclude broken variants from previous run artifact list (comma sha256)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: thirdparty-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit tests
+        run: python -m unittest discover -s tests
+      - name: Sync releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXCLUDE_BROKEN: ${{ inputs.exclude_broken }}
+        run: |
+          set -o pipefail
+          EXTRA=""
+          if [ -n "$EXCLUDE_BROKEN" ]; then
+            echo "$EXCLUDE_BROKEN" | tr ',' '\n' | python3 -c "import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))" > exclude.json
+            EXTRA="--exclude-sha-file exclude.json"
+          fi
+          python -u sync_thirdparty.py --batch-size 10 --jobs 3 --upload-jobs 3 --prune-extra --broken-out broken-variants.json $EXTRA 2>&1 | tee sync.log
+      - name: Upload broken list
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: broken-variants
+          path: |
+            broken-variants.json
+            sync.log
+          if-no-files-found: ignore

@@ -27,7 +27,7 @@ Downloads are streamed to a small cache, verified against Size+SHA256sum,
 uploaded in batches with ``gh release upload --clobber`` and evicted, so the
 cache never holds more than a few batches (the full mirror is ~21.9 GB).
 Re-running is incremental: an asset already live in the correct release with
-the correct size (and, when a previous manifest is available, the same
+the correct uploaded state and SHA-256 (and, when a previous manifest is available, the same
 sha256) is skipped.
 
 After every release verifies against the desired set, an immutable manifest
@@ -69,6 +69,7 @@ RELEASE_PREFIX = "thirdparty-25.12"
 USER_AGENT = "rustwrt-thirdparty-feed-sync/2.0"
 GITHUB_ASSET_LIMIT = 2 * 1024 * 1024 * 1024  # 2 GiB per release asset
 MANIFEST_ASSET = "thirdparty-manifest.json.gz"
+KNOWN_BROKEN_FILE = Path(__file__).with_name("known-broken-variants.json")
 
 # The 15 architectures for which the thirdparty index exists (verified
 # 2026-12-23 against rustwrt.pages.dev; other arches have no thirdparty).
@@ -487,28 +488,100 @@ def plan_releases(files: dict, max_assets: int = 950) -> dict:
     return releases
 
 
-def plan_diff(desired: list, live_assets: dict, previous: dict | None = None):
-    """Decide uploads/skips for one release.
+@dataclass(frozen=True)
+class LiveAsset:
+    size: int
+    digest: str
+    state: str
 
-    desired: [PackageFile] for this tag.  live_assets: name -> size actually
-    on GitHub in this tag.  previous: asset_name -> manifest entry from the
-    last published manifest (optional).  Skip only when the asset is live
-    with the exact size and, if a previous manifest exists, it records the
-    same sha256 for that asset name in this tag.
+    def matches(self, size: int, sha256: str) -> bool:
+        return (self.size == size and self.state == "uploaded"
+                and self.digest.lower() == "sha256:" + sha256.lower())
+
+
+def incremental_releases(files: dict, live_by_tag: dict,
+                         max_assets: int = 950) -> dict:
+    """Preserve every existing URL; never clobber or prune to make room.
+
+    Reuse exact uploaded content even when the canonical variant or sorted
+    shard boundaries change. New/changed assets get a unique URL; allocate
+    overflow shards including any old/starter assets in capacity accounting.
     """
+    if not 1 <= max_assets <= 1000:
+        raise SyncError("--max-assets must be between 1 and 1000")
+    tags_by_bucket = {}
+    for bucket in bucket_files(files):
+        pattern = (rf"{re.escape(RELEASE_PREFIX)}-all-part[1-9][0-9]*"
+                   if bucket == "all" else
+                   rf"{re.escape(RELEASE_PREFIX)}-{re.escape(bucket)}(?:-part[1-9][0-9]*)?")
+        tags_by_bucket[bucket] = sorted(t for t in live_by_tag
+                                         if re.fullmatch(pattern, t))
+    name_by_bucket = {}
+    for bucket, tags in tags_by_bucket.items():
+        locations = {}
+        for tag in tags:
+            for name, record in live_by_tag[tag].items():
+                locations.setdefault(name, []).append((tag, record))
+        name_by_bucket[bucket] = locations
+    occupied = {tag: set(records) for tag, records in live_by_tag.items()}
+    chosen_names = set()
+    releases = {}
+    for bucket, items in bucket_files(files).items():
+        locations = name_by_bucket[bucket]
+        for item in items:
+            stem = item.filename[:-4]
+            candidates = list(dict.fromkeys((item.asset_name, item.filename,
+                f"{stem}__sha256-{item.sha256[:12]}.ipk",
+                f"{stem}__sha256-{item.sha256}.ipk")))
+            selected = None
+            for candidate in candidates:
+                name = candidate.replace("~", ".")
+                if name in chosen_names:
+                    continue
+                for tag, record in locations.get(name, []):
+                    if record.matches(item.size, item.sha256):
+                        selected = (candidate, tag)
+                        break
+                if selected:
+                    break
+            if selected:
+                item.asset_name, item.release_tag = selected
+            else:
+                candidate = item.asset_name
+                name = candidate.replace("~", ".")
+                if name in locations or name in chosen_names:
+                    candidate = f"{stem}__sha256-{item.sha256}.ipk"
+                    name = candidate.replace("~", ".")
+                if name in chosen_names:
+                    raise SyncError(f"sanitized asset name collision: {name}")
+                # Existing mismatched full-hash names remain untouched;
+                # choose a different shard for the same content-addressed name.
+                part = 1
+                while True:
+                    tag = part_tag(bucket, part)
+                    names = occupied.setdefault(tag, set())
+                    if len(names) < max_assets and name not in names:
+                        break
+                    part += 1
+                occupied[tag].add(name)
+                item.asset_name, item.release_tag = candidate, tag
+            chosen_names.add(item.github_name)
+            releases.setdefault(item.release_tag, []).append(item)
+    for items in releases.values():
+        items.sort(key=lambda item: item.asset_name)
+    return releases
+
+
+def plan_diff(desired: list, live_assets: dict, previous: dict | None = None):
+    """Only a verified uploaded SHA-256 + size skips upload."""
     upload, skip = [], []
     for item in desired:
-        live_size = live_assets.get(item.github_name)
+        record = live_assets.get(item.github_name)
         prev = (previous or {}).get(item.github_name)
-        prev_ok = (
-            previous is None
-            or (
-                prev is not None
-                and (prev.get("sha256") or "").lower() == item.sha256
-                and prev.get("release_tag") == item.release_tag
-            )
-        )
-        if live_size == item.size and prev_ok:
+        prev_ok = previous is None or (
+            prev is not None and prev.get("sha256", "").lower() == item.sha256
+            and prev.get("release_tag") == item.release_tag)
+        if isinstance(record, LiveAsset) and record.matches(item.size, item.sha256) and prev_ok:
             skip.append(item)
         else:
             upload.append(item)
@@ -598,12 +671,7 @@ def gh_release_exists(repo: str, tag: str) -> bool:
 
 
 def gh_list_assets(repo: str, tag: str) -> dict:
-    """Live assets of one release: name -> size.  {} if no such release.
-
-    Resolves the release id first, then pages the assets endpoint
-    (a release holds up to ~950 assets, more than one API page; the
-    embedded .assets array of the release object is not paginated).
-    """
+    """Paginated live asset metadata, including server digest and state."""
     result = run_gh(
         ["api", f"repos/{repo}/releases/tags/{tag}", "--jq", ".id"],
         check=False,
@@ -616,17 +684,33 @@ def gh_list_assets(repo: str, tag: str) -> dict:
     result = run_gh(
         ["api", "--paginate",
          f"repos/{repo}/releases/{release_id}/assets?per_page=100",
-         "--jq", ".[] | [.name, (.size|tostring)] | @tsv"],
+         "--jq", '.[] | [.name, (.size|tostring), (.digest // ""), .state] | @tsv'],
         check=False,
     )
     if result.returncode != 0:
         raise SyncError(f"cannot list assets of {tag}: {(result.stderr or '')[:300]}")
     assets = {}
     for line in result.stdout.splitlines():
-        name, _, size = line.partition("\t")
-        if name:
-            assets[name] = int(size or 0)
+        name, size, digest, state = line.split("\t")
+        if name in assets:
+            raise SyncError(f"{tag}: duplicate asset metadata for {name}")
+        assets[name] = LiveAsset(int(size), digest, state)
     return assets
+
+
+def gh_inventory(repo: str) -> dict:
+    result = run_gh(["api", "--paginate", f"repos/{repo}/releases?per_page=100",
+                     "--jq", '.[] | [.tag_name, (.draft|tostring)] | @tsv'])
+    tags = []
+    for line in result.stdout.splitlines():
+        tag, draft = line.split("\t")
+        if re.fullmatch(rf"{re.escape(RELEASE_PREFIX)}-(?:all-part[1-9][0-9]*|"
+                        rf"(?:{'|'.join(map(re.escape, ARCHES))})(?:-part[1-9][0-9]*)?)", tag):
+            if draft == "true":
+                raise SyncError(f"release {tag} is draft, refusing to advertise nonpublic URLs")
+            tags.append(tag)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(zip(tags, pool.map(lambda tag: gh_list_assets(repo, tag), tags)))
 
 
 def gh_ensure_release(repo: str, tag: str, notes: str) -> None:
@@ -644,23 +728,35 @@ def gh_ensure_release(repo: str, tag: str, notes: str) -> None:
 
 
 def gh_upload(repo: str, tag: str, paths: list) -> None:
+    """Never replace a URL. On partial retry skip only exact uploaded bytes."""
+    expected = {}
+    for path in paths:
+        with path.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        expected[path.name.replace("~", ".")] = (path, path.stat().st_size, digest)
+    if len(expected) != len(paths):
+        raise SyncError(f"{tag}: colliding upload path names")
     last_error = None
     for attempt in range(4):
+        live = gh_list_assets(repo, tag)
+        pending = []
+        for name, (path, size, sha) in expected.items():
+            rec = live.get(name)
+            if rec is None:
+                pending.append(path)
+            elif not rec.matches(size, sha):
+                raise SyncError(f"{tag}/{name}: occupied by different or incomplete asset; rerun to allocate a different URL")
+        if not pending:
+            return
         result = run_gh(
-            ["release", "upload", tag, "--repo", repo, "--clobber",
-             *[str(path) for path in paths]],
-            check=False,
-        )
+            ["release", "upload", tag, "--repo", repo,
+             *[str(path) for path in pending]], check=False)
         if result.returncode == 0:
             return
         last_error = (result.stderr or result.stdout or "").strip()[:500]
         if attempt < 3:
             time.sleep(10 * (attempt + 1))
     raise SyncError(f"upload to {tag} failed after retries: {last_error}")
-
-
-def gh_delete_asset(repo: str, tag: str, name: str) -> None:
-    run_gh(["release", "delete-asset", tag, name, "--repo", repo, "--yes"])
 
 
 # --------------------------------------------------------------------------
@@ -728,12 +824,6 @@ def download_verified(item: PackageFile, cache_dir: Path) -> Path:
     raise SyncError(f"download failed for {item.filename}: {last_error}")
 
 
-def capacity_prune_count(live_count: int, new_count: int,
-                         extra_count: int, cap: int = 1000) -> int:
-    """Extra assets to delete so live + new uploads fit the release cap."""
-    return max(0, min(extra_count, live_count + new_count - cap))
-
-
 def sync_release(tag: str, items: list, args, cache_dir: Path,
                  previous: dict | None = None) -> dict:
     live = gh_list_assets(args.repo, tag)
@@ -749,21 +839,12 @@ def sync_release(tag: str, items: list, args, cache_dir: Path,
               flush=True)
     if not items:
         raise SyncError(f"[{tag}] desired set is empty; refusing to sync")
-    # GitHub caps a release at 1000 assets. A full all-part release plus
-    # previous-generation extras plus new renamed variants exceeds it and
-    # uploads fail 422 mid-sync. Prune only as many extra (not-desired)
-    # assets as capacity requires, before uploading; the rest stay until
-    # an explicit --prune-extra after the site pin moves.
-    new_names = [item.github_name for item in upload
-                 if item.github_name not in live]
-    prune_for_capacity = capacity_prune_count(len(live), len(new_names),
-                                              len(extra))
-    if prune_for_capacity:
-        for name in extra[:prune_for_capacity]:
-            gh_delete_asset(args.repo, tag, name)
-        print(f"[{tag}] pruned {prune_for_capacity} extra assets for "
-              f"1000-asset release capacity", flush=True)
-        extra = extra[prune_for_capacity:]
+    # Planner reserves new URL slots; a concurrent change must fail closed.
+    collisions = [item.github_name for item in upload if item.github_name in live]
+    if collisions:
+        raise SyncError(f"[{tag}] occupied asset URL(s); rerun planning: {collisions[:5]}")
+    if len(live) + len(upload) > 1000:
+        raise SyncError(f"[{tag}] live capacity changed; rerun planning for rollover")
     gh_ensure_release(
         args.repo, tag,
         "Mirror of kiddin9/thirdparty .ipk files listed by the signed "
@@ -836,28 +917,21 @@ def sync_release(tag: str, items: list, args, cache_dir: Path,
             print(f"[{tag}] retrying {len(pending)} failed batches",
                   flush=True)
             time.sleep(30)
-    # Verify live state after upload (count + every size).
+    # Verify live state after upload (count, size, uploaded state and SHA-256).
     live_after = gh_list_assets(args.repo, tag)
     missing = [item.github_name for item in items
-               if live_after.get(item.github_name) != item.size]
+               if not isinstance(live_after.get(item.github_name), LiveAsset)
+               or not live_after[item.github_name].matches(item.size, item.sha256)]
     if args.limit:
         print(f"[{tag}] limit run: {len(missing)} desired still missing "
               "(expected)", flush=True)
     elif missing:
         raise SyncError(
             f"[{tag}] verify failed: {len(missing)} assets missing/wrong "
-            f"size, first: {missing[:10]}")
+            f"size, digest or state, first: {missing[:10]}")
     else:
         print(f"[{tag}] VERIFIED {len(items)} assets "
               f"{sum(i.size for i in items)} bytes", flush=True)
-    if extra and args.prune_extra and not args.limit and not missing:
-        # Assets from a previous generation (upstream rotated versions
-        # while the mirror was uploading).  Only prune once every desired
-        # asset is live, so the release is never left incomplete.
-        for name in extra:
-            gh_delete_asset(args.repo, tag, name)
-        print(f"[{tag}] pruned {len(extra)} extra assets", flush=True)
-        extra = []
     return {"tag": tag, "desired": len(items), "skipped": len(skip),
             "uploaded": uploaded, "extra": len(extra),
             "bytes": total, "missing": len(missing)}
@@ -868,7 +942,7 @@ def pre_manifest_extra(releases, live_by_tag):
 
     Extra assets belong to the previous generation and must stay live
     until rustwrt-site pins the new manifest, so they never block
-    publishing it.  Pruning happens in a later --prune-extra run.
+    publishing it. Prune requires a separately verified public pin; sync never deletes.
     """
     extra_by_tag = {}
     for tag in sorted(releases):
@@ -886,6 +960,117 @@ def format_gb(byte_count: int) -> str:
     return f"{byte_count / 1e9:.3f} GB"
 
 
+def load_broken_shas(known_file: Path, extra_file=None) -> frozenset:
+    """Retain known exact broken variants across upstream generations."""
+    shas = set()
+    for path in (known_file, extra_file):
+        if path is None:
+            continue
+        try:
+            for entry in json.loads(Path(path).read_text(encoding="utf-8")):
+                sha = entry["sha256"] if isinstance(entry, dict) else entry
+                if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+                    raise ValueError("invalid SHA-256")
+                shas.add(sha)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise SyncError(f"invalid known-broken variants file {path}: {error}") from error
+    return frozenset(shas)
+
+
+def fetch_pinned_manifest(repo: str, tag: str, sha: str) -> dict:
+    if not re.fullmatch(r"[0-9a-f]{64}", sha or "") or not re.fullmatch(
+            rf"{re.escape(RELEASE_PREFIX)}-manifest-[0-9]{{8}}-{sha[:8]}", tag or ""):
+        raise SyncError("repair requires exact immutable manifest tag and full SHA-256")
+    url = f"https://github.com/{repo}/releases/download/{tag}/{MANIFEST_ASSET}"
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=90) as response:
+        data = response.read()
+    if hashlib.sha256(data).hexdigest() != sha:
+        raise SyncError("pinned manifest SHA-256 mismatch")
+    manifest = json.loads(gzip.decompress(data))
+    if (manifest.get("schema") != 1 or manifest.get("series") != "25.12"
+            or manifest.get("repo") != repo):
+        raise SyncError("pinned manifest schema/repo/series mismatch")
+    return manifest
+
+
+def repair_manifest_plan(manifest: dict, live_by_tag: dict, repo: str,
+                         generated_at: str, max_assets: int = 950):
+    """Preserve pinned stanzas, taxonomy and healthy URL mappings exactly.
+
+    Remap only entries whose pinned GitHub asset no longer matches digest,
+    size or uploaded state. Download candidates only from pinned upstream
+    paths; never re-read changing indexes in this mode.
+    """
+    revised = json.loads(json.dumps(manifest))
+    if (manifest["asset_count"] != len(manifest["assets"])
+            or manifest["entry_count"] != sum(map(len, manifest["entries_by_arch"].values()))
+            or set(manifest["entries_by_arch"]) != set(ARCHES)
+            or set(manifest["excluded_packages"]) != EXCLUDED_PACKAGES):
+        raise SyncError("pinned manifest counts, arches or closure policy mismatch")
+    entries = {}
+    for arch, rows in revised["entries_by_arch"].items():
+        for row in rows:
+            key = (row["filename"], row["sha256"])
+            entries.setdefault(key, []).append((arch, row))
+    files, repair = {}, {}
+    for asset in revised["assets"]:
+        filename, sha = asset["filename"], asset["sha256"]
+        key = filename, sha
+        if (key in files or key not in entries or filename != os.path.basename(filename)
+                or not filename.endswith(".ipk") or not re.fullmatch(r"[0-9a-f]{64}", sha)
+                or not 0 <= asset["size"] < GITHUB_ASSET_LIMIT):
+            raise SyncError(f"invalid or duplicate pinned variant: {filename}")
+        item = PackageFile(filename, asset["package"], asset["version"],
+                           asset["architecture"], asset["size"], sha,
+                           license=asset["license"], asset_name=asset["asset_name"],
+                           release_tag=asset["release_tag"])
+        if item.github_url(repo) != asset["github_url"]:
+            raise SyncError(f"invalid pinned GitHub URL: {filename}")
+        for arch, row in entries[key]:
+            expected = f"{UPSTREAM_BASE_URL}/{arch}/{UPSTREAM_CATEGORY}/" + urllib.parse.quote(filename)
+            if (row["source_url"] != expected or row["size"] != item.size
+                    or row["asset_name"] != asset["asset_name"]
+                    or row["release_tag"] != asset["release_tag"]
+                    or row["github_url"] != asset["github_url"]):
+                raise SyncError(f"inconsistent pinned entry/source path: {arch}/{filename}")
+            item.arches.add(arch)
+            item.source_urls[arch] = expected
+            item.download_urls[arch] = expected
+        if set(asset["archs"]) != item.arches:
+            raise SyncError(f"pinned asset arch list differs: {filename}")
+        files[key] = item
+        old = live_by_tag.get(item.release_tag, {}).get(item.github_name)
+        if not isinstance(old, LiveAsset) or not old.matches(item.size, sha):
+            repair[key] = item
+    if set(entries) != set(files) or sum(item.size for item in files.values()) != manifest["total_bytes"]:
+        raise SyncError("pinned manifest variant closure/size mismatch")
+    # Reserve healthy mappings so candidates cannot reuse a conflicting name.
+    assign_asset_names(repair)
+    incremental_releases(repair, live_by_tag, max_assets)
+    mappings = []
+    for asset in revised["assets"]:
+        key = asset["filename"], asset["sha256"]
+        if key not in repair:
+            continue
+        item = repair[key]
+        old_url = asset["github_url"]
+        new_values = {"asset_name": item.github_name, "release_tag": item.release_tag,
+                      "github_url": item.github_url(repo)}
+        asset.update(new_values)
+        for _, row in entries[key]:
+            row.update(new_values)
+        mappings.append((asset["filename"], asset["sha256"], old_url, asset["github_url"]))
+    names = [item.github_name for item in files.values()]
+    if len(names) != len(set(names)):
+        raise SyncError("repair mapping created a duplicate global asset name")
+    revised["generated_at"] = generated_at
+    releases = {}
+    for item in files.values():
+        releases.setdefault(item.release_tag, []).append(item)
+    return revised, files, releases, mappings
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", default=DEFAULT_REPO)
@@ -894,6 +1079,10 @@ def main(argv=None) -> int:
                         help="index category under <arch>/ (kiddin9 upstream)")
     parser.add_argument("--filter-foreign", action="store_true",
                         help="drop foreign-arch entries (upstream leak)")
+    parser.add_argument("--repair-manifest-tag", help="repair this immutable pinned manifest only")
+    parser.add_argument("--repair-manifest-sha", help="full pinned manifest SHA-256")
+    parser.add_argument("--repair-expected-count", type=int,
+                        help="fail unless exactly this many pinned assets need remapping")
     parser.add_argument("--upstream", action="store_true",
                         help="sync from upstream KWRT/kiddin9 directly "
                              "(base-url/category/filter-foreign preset)")
@@ -928,11 +1117,19 @@ def main(argv=None) -> int:
     parser.add_argument("--broken-out",
                         help="write JSON list of 404-broken variants here")
     parser.add_argument("--prune-extra", action="store_true",
-                        help="delete live .ipk assets not in the desired "
-                             "set (previous generation) after verify")
+                        help="disabled: prune requires independently verified public pin")
     parser.add_argument("--no-manifest-publish", action="store_true",
                         help="do not publish the manifest release at the end")
     args = parser.parse_args(argv)
+    if args.prune_extra:
+        parser.error("prune is disabled in sync; verify the new public site pin before any separate deletion")
+    repairing = args.repair_manifest_tag is not None or args.repair_manifest_sha is not None
+    if repairing and (not args.repair_manifest_tag or not args.repair_manifest_sha
+                      or args.upstream or args.arch or args.tag or args.limit
+                      or args.exclude_sha_file or args.state_time):
+        parser.error("repair requires exact tag and SHA, full pinned manifest only")
+    if args.repair_expected_count is not None and not repairing:
+        parser.error("--repair-expected-count requires repair mode")
     if args.upstream:
         args.base_url = UPSTREAM_BASE_URL
         args.category = UPSTREAM_CATEGORY
@@ -951,47 +1148,61 @@ def main(argv=None) -> int:
         parser.error("partial --arch changes canonical variants; "
                      "refusing to sync a subset of arches")
 
-    indexes = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-        fetched = dict(zip(arches, pool.map(
-            lambda arch: fetch_index(args.base_url, arch, category=args.category), arches)))
-    for arch in arches:
-        indexes[arch] = fetched[arch]
-        print(f"index {arch}: {len(indexes[arch])} entries", flush=True)
-    excluded_shas = frozenset()
-    if args.exclude_sha_file:
-        excluded_shas = frozenset(
-            entry['sha256'] if isinstance(entry, dict) else entry
-            for entry in json.loads(Path(args.exclude_sha_file).read_text()))
-        print(f"excluding {len(excluded_shas)} broken variants")
     args._broken = []
-    files, by_arch, stats = collect_files(indexes, args.base_url,
-                                          category=args.category,
-                                          filter_foreign=args.filter_foreign,
-                                          excluded_shas=excluded_shas)
-    releases = plan_releases(files, args.max_assets)
-
-    print("\nper-arch (index entries, excluded, kept):")
-    for arch in arches:
-        entry = stats[arch]
-        print(f"  {arch:28s} entries={entry['entries']:5d} "
-              f"excluded={entry['excluded']:3d} kept={len(by_arch[arch]):5d}")
-    renamed = sum(1 for item in files.values()
-                  if item.asset_name != item.filename)
-    total_bytes = sum(item.size for item in files.values())
-    print(f"\nkept entries: {sum(len(v) for v in by_arch.values())}  "
-          f"unique variants/assets: {len(files)}  renamed: {renamed}  "
-          f"{format_gb(total_bytes)} ({total_bytes} bytes)")
-    print("releases:")
-    for tag in sorted(releases):
-        items = releases[tag]
-        print(f"  {tag:42s} assets={len(items):5d} "
-              f"{format_gb(sum(i.size for i in items))}")
-
     generated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    manifest = build_manifest(files, by_arch, args.repo, generated_at,
-                              broken_variants=sorted(excluded_shas),
-                              state_time=args.state_time)
+    if repairing:
+        pinned = fetch_pinned_manifest(args.repo, args.repair_manifest_tag,
+                                       args.repair_manifest_sha)
+        live_by_tag = gh_inventory(args.repo)
+        manifest, files, releases, mappings = repair_manifest_plan(
+            pinned, live_by_tag, args.repo, generated_at, args.max_assets)
+        if args.repair_expected_count is not None and len(mappings) != args.repair_expected_count:
+            raise SyncError(f"repair expected {args.repair_expected_count} remaps; found {len(mappings)}")
+        if not mappings:
+            print("Pinned manifest already matches live assets; no repair generation needed")
+            return 0
+        print(f"REPAIR PLAN entries={manifest['entry_count']} assets={len(files)} remap={len(mappings)}")
+        for filename, sha, old_url, new_url in mappings:
+            print(f"REMAP {filename} sha256={sha} {old_url} -> {new_url}")
+    else:
+        indexes = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            fetched = dict(zip(arches, pool.map(
+                lambda arch: fetch_index(args.base_url, arch, category=args.category), arches)))
+        for arch in arches:
+            indexes[arch] = fetched[arch]
+            print(f"index {arch}: {len(indexes[arch])} entries", flush=True)
+        excluded_shas = load_broken_shas(KNOWN_BROKEN_FILE, args.exclude_sha_file)
+        print(f"excluding {len(excluded_shas)} known broken variants (exact hashes)")
+        args._broken = []
+        files, by_arch, stats = collect_files(indexes, args.base_url,
+                                              category=args.category,
+                                              filter_foreign=args.filter_foreign,
+                                              excluded_shas=excluded_shas)
+        live_by_tag = gh_inventory(args.repo)
+        releases = incremental_releases(files, live_by_tag, args.max_assets)
+
+        print("\nper-arch (index entries, excluded, kept):")
+        for arch in arches:
+            entry = stats[arch]
+            print(f"  {arch:28s} entries={entry['entries']:5d} "
+                  f"excluded={entry['excluded']:3d} kept={len(by_arch[arch]):5d}")
+        renamed = sum(1 for item in files.values()
+                      if item.asset_name != item.filename)
+        total_bytes = sum(item.size for item in files.values())
+        print(f"\nkept entries: {sum(len(v) for v in by_arch.values())}  "
+              f"unique variants/assets: {len(files)}  renamed: {renamed}  "
+              f"{format_gb(total_bytes)} ({total_bytes} bytes)")
+        print("releases:")
+        for tag in sorted(releases):
+            items = releases[tag]
+            print(f"  {tag:42s} assets={len(items):5d} "
+                  f"{format_gb(sum(i.size for i in items))}")
+
+        generated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        manifest = build_manifest(files, by_arch, args.repo, generated_at,
+                                  broken_variants=sorted(excluded_shas),
+                                  state_time=args.state_time)
     manifest_gz = manifest_gzip_bytes(manifest)
     date = time.strftime("%Y%m%d", time.gmtime())
     mtag, msha = manifest_tag(manifest_gz, date)
@@ -1001,6 +1212,12 @@ def main(argv=None) -> int:
         Path(args.manifest_out).write_bytes(manifest_gz)
         print(f"manifest written to {args.manifest_out}")
     if args.dry_run:
+        uploads = extras = skips = 0
+        for tag, items in sorted(releases.items()):
+            upload, skip, extra = plan_diff(items, live_by_tag.get(tag, {}))
+            uploads += len(upload); skips += len(skip); extras += len(extra)
+            print(f"DRY-RUN {tag}: upload={len(upload)} skip={len(skip)} old retained={len(extra)}")
+        print(f"DRY-RUN uploads={uploads} skips={skips} old retained={extras}")
         return 0
 
     tags = sorted(releases)
@@ -1060,7 +1277,7 @@ def main(argv=None) -> int:
         if extra_total:
             print(f"pre-manifest verify: missing=0 extra={extra_total} "
                   f"across {len(extra_by_tag)} releases (previous "
-                  "generation; prune after site pin moves)", flush=True)
+                  "generation; retain until new public site pin verified)", flush=True)
         manifest_path = cache_dir / MANIFEST_ASSET
         manifest_path.write_bytes(manifest_gz)
         gh_ensure_release(
@@ -1070,6 +1287,9 @@ def main(argv=None) -> int:
             f"sha256({MANIFEST_ASSET})={msha}. rustwrt-site pins this tag "
             "and hash; do not edit or delete this release.")
         gh_upload(args.repo, mtag, [manifest_path])
+        manifest_live = gh_list_assets(args.repo, mtag).get(MANIFEST_ASSET)
+        if not isinstance(manifest_live, LiveAsset) or not manifest_live.matches(len(manifest_gz), msha):
+            raise SyncError("manifest upload not verified by GitHub digest and state")
         print(f"\nMANIFEST PUBLISHED {mtag} {MANIFEST_ASSET} sha256={msha}")
     elif not full:
         print("\npartial tag set: manifest NOT published")

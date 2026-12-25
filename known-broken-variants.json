@@ -1,0 +1,164 @@
+[
+  {
+    "package": "luci-app-lingtigameacc",
+    "filename": "luci-app-lingtigameacc_1.0.0-r1_all.ipk",
+    "sha256": "074290fc0f79bbaa68ea1ca3b475a715e048c24b00d2599568d9d0a67d031fea",
+    "archs": [
+      "arm_arm1176jzf-s_vfp"
+    ],
+    "error": "download failed for luci-app-lingtigameacc_1.0.0-r1_all.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci1-artifact"
+  },
+  {
+    "package": "gately",
+    "filename": "gately_0.6.8.6-r43_arm_cortex-a9_vfpv3-d16.ipk",
+    "sha256": "20cc1c828f89abae108cf4a4a9bb6c5c4593b98d9482086979d276ba5ccfbb3c",
+    "archs": [
+      "arm_cortex-a9_vfpv3-d16"
+    ],
+    "error": "download failed for gately_0.6.8.6-r43_arm_cortex-a9_vfpv3-d16.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci3-artifact"
+  },
+  {
+    "package": "gately",
+    "filename": "gately_0.6.8.6-r43_arm_cortex-a15_neon-vfpv4.ipk",
+    "sha256": "2f9373ad32a544e025e20a0872c2ac52ce817a1bce8f5a7b7fd76944364c62cd",
+    "archs": [
+      "arm_cortex-a15_neon-vfpv4"
+    ],
+    "error": "download failed for gately_0.6.8.6-r43_arm_cortex-a15_neon-vfpv4.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci1-artifact"
+  },
+  {
+    "package": "lingtigameacc",
+    "filename": "lingtigameacc_2.1.2-r1_arm_arm1176jzf-s_vfp.ipk",
+    "sha256": "3b09fdfb985542f154d1f55d8139f112bddbf9f10f31241591a1693d19307ad9",
+    "archs": [
+      "arm_arm1176jzf-s_vfp"
+    ],
+    "error": "download failed for lingtigameacc_2.1.2-r1_arm_arm1176jzf-s_vfp.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci1-artifact"
+  },
+  {
+    "package": "luci-app-kwall",
+    "filename": "luci-app-kwall_1.0-r1_all.ipk",
+    "sha256": "3c7922fc18566b57003754527772c4e43f119f2a1ee4df69d5a5e3267a54de10",
+    "archs": [
+      "x86_64"
+    ],
+    "error": "download failed for luci-app-kwall_1.0-r1_all.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci1-artifact"
+  },
+  {
+    "package": "vmlinux-btf",
+    "filename": "vmlinux-btf_6.12.94-r1_arm_arm1176jzf-s_vfp.ipk",
+    "sha256": "46bf15cc64570c05afca87c639b90cb2b3bceec0d630b254f9f5ce658f5167b7",
+    "archs": [
+      "arm_arm1176jzf-s_vfp"
+    ],
+    "error": "download failed for vmlinux-btf_6.12.94-r1_arm_arm1176jzf-s_vfp.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci1-artifact"
+  },
+  {
+    "package": "gately",
+    "filename": "gately_0.6.8.6-r43_mips_24kc.ipk",
+    "sha256": "7249867e7a8bf7beda423e16924fc8c6af8d5924c526b462465d4d39f82a4e1b",
+    "archs": [
+      "mips_24kc"
+    ],
+    "error": "download failed for gately_0.6.8.6-r43_mips_24kc.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci3-artifact"
+  },
+  {
+    "package": "natmap",
+    "filename": "natmap_20260214-r1_arm_arm1176jzf-s_vfp.ipk",
+    "sha256": "7e2b0da9c73f7c3989c52290563456da9954bdf9b4e7364733bed4a9dc25d1cf",
+    "archs": [
+      "arm_arm1176jzf-s_vfp"
+    ],
+    "error": "download failed for natmap_20260214-r1_arm_arm1176jzf-s_vfp.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci1-artifact"
+  },
+  {
+    "package": "vmlinux-btf",
+    "filename": "vmlinux-btf_6.12.94-r1_i386_pentium4.ipk",
+    "sha256": "8cea000fa69edb8714ca628fa3eac55ba77fe31dced3306cfe2aaf70ae3729ca",
+    "archs": [
+      "i386_pentium4"
+    ],
+    "error": "download failed for vmlinux-btf_6.12.94-r1_i386_pentium4.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci3-artifact"
+  },
+  {
+    "package": "luci-app-dae",
+    "filename": "luci-app-dae_27.280.61624~55a9e57_all.ipk",
+    "sha256": "a482b33cabdcc8f8caa9990d9769957626cbf6b6e096e900fa033c9c4c027000",
+    "archs": [
+      "i386_pentium4"
+    ],
+    "error": "download failed for luci-app-dae_27.280.61624~55a9e57_all.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci1-artifact"
+  },
+  {
+    "package": "luci-app-natmap",
+    "filename": "luci-app-natmap_zzz-99.999.99999-1.0.2-r1_all.ipk",
+    "sha256": "a7fc41c29f82db53f495897343d724e338fc00a01c68747aee3e7f78120873c5",
+    "archs": [
+      "arm_arm1176jzf-s_vfp",
+      "i386_pentium4"
+    ],
+    "error": "download failed for luci-app-natmap_zzz-99.999.99999-1.0.2-r1_all.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci1-artifact"
+  },
+  {
+    "package": "natmap",
+    "filename": "natmap_20260214-r1_i386_pentium4.ipk",
+    "sha256": "b80e8daf91f3733cf5bacbf805449c6506fb864c51788903dd7b5079364794fe",
+    "archs": [
+      "i386_pentium4"
+    ],
+    "error": "download failed for natmap_20260214-r1_i386_pentium4.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci3-artifact"
+  },
+  {
+    "package": "luci-app-nft-timecontrol",
+    "filename": "luci-app-nft-timecontrol_3.1.5-r4_all.ipk",
+    "sha256": "c0d606a0bb4eca3374bfd1ed3ed01837916b8e0e9389718dfdaecd63caf6ed7c",
+    "archs": [
+      "arm_arm1176jzf-s_vfp",
+      "i386_pentium4"
+    ],
+    "error": "download failed for luci-app-nft-timecontrol_3.1.5-r4_all.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci1-artifact"
+  },
+  {
+    "package": "luci-app-dae",
+    "filename": "luci-app-dae_27.280.61624~55a9e57_all.ipk",
+    "sha256": "c27da308c502e55cb9beaf355bc7b4fa1dc39d99a26e28890bb0990fa5f0beec",
+    "archs": [
+      "arm_arm1176jzf-s_vfp"
+    ],
+    "error": "download failed for luci-app-dae_27.280.61624~55a9e57_all.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci1-artifact"
+  },
+  {
+    "package": "gately",
+    "filename": "gately_0.6.8.6-r43_riscv64_generic.ipk",
+    "sha256": "cfb6fd6a85c403cc4ef8cff6b2144fa1d5a5bd3925e5e99109d6bd0e625d86ba",
+    "archs": [
+      "riscv64_generic"
+    ],
+    "error": "download failed for gately_0.6.8.6-r43_riscv64_generic.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci4-artifact"
+  },
+  {
+    "package": "gately",
+    "filename": "gately_0.6.8.6-r43_arm_cortex-a9.ipk",
+    "sha256": "ea30d5c0d4e287cca09efead826199ded057b821b27dad73894d82dacecffa14",
+    "archs": [
+      "arm_cortex-a9"
+    ],
+    "error": "download failed for gately_0.6.8.6-r43_arm_cortex-a9.ipk: HTTP Error 404: Not Found",
+    "source_artifact": "ci3-artifact"
+  }
+]

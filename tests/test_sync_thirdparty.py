@@ -178,15 +178,15 @@ class PlanTest(unittest.TestCase):
         files, _, _ = s.collect_files(two_arch_indexes(), "https://x")
         s.plan_releases(files, 950)
         items = [i for i in files.values() if i.bucket == "all"]
-        live = {items[0].asset_name: items[0].size,
-                "stale_1_all.ipk": 5}
+        live = {items[0].asset_name: s.LiveAsset(items[0].size, "sha256:" + items[0].sha256, "uploaded"),
+                "stale_1_all.ipk": s.LiveAsset(5, "", "starter")}
         upload, skip, extra = s.plan_diff(items, live)
         self.assertEqual([i.asset_name for i in skip],
                          [items[0].asset_name])
         self.assertEqual(len(upload), 1)
         self.assertEqual(extra, ["stale_1_all.ipk"])
         # Wrong size live -> re-upload.
-        live[items[0].asset_name] += 1
+        live[items[0].asset_name] = s.LiveAsset(items[0].size+1, "sha256:" + items[0].sha256, "uploaded")
         upload, skip, _ = s.plan_diff(items, live)
         self.assertEqual(len(upload), 2)
 
@@ -194,7 +194,7 @@ class PlanTest(unittest.TestCase):
         files, _, _ = s.collect_files(two_arch_indexes(), "https://x")
         s.plan_releases(files, 950)
         items = [i for i in files.values() if i.bucket == "all"]
-        live = {i.asset_name: i.size for i in items}
+        live = {i.asset_name: s.LiveAsset(i.size, "sha256:" + i.sha256, "uploaded") for i in items}
         previous = {i.asset_name: {"sha256": i.sha256,
                                    "release_tag": i.release_tag}
                     for i in items}
@@ -207,10 +207,10 @@ class PlanTest(unittest.TestCase):
     def test_pre_manifest_extra_does_not_block_publish(self):
         files, _, _ = s.collect_files(two_arch_indexes(), "https://x")
         releases = s.plan_releases(files, 950)
-        live = {tag: {i.github_name: i.size for i in items}
+        live = {tag: {i.github_name: s.LiveAsset(i.size, "sha256:" + i.sha256, "uploaded") for i in items}
                 for tag, items in releases.items()}
         tag = sorted(releases)[0]
-        live[tag]["stale_1_all.ipk"] = 5
+        live[tag]["stale_1_all.ipk"] = s.LiveAsset(5, "", "starter")
         extra = s.pre_manifest_extra(releases, live)
         self.assertEqual(extra, {tag: ["stale_1_all.ipk"]})
         # Missing desired asset still fails closed.
@@ -263,5 +263,5 @@ class GithubNameTest(unittest.TestCase):
                       manifest["assets"][0]["github_url"])
         # Live listing uses the sanitized name -> skip, not re-upload.
         upload, skip, extra = s.plan_diff(
-            [item], {"foo_1.0.git1-r1_all.ipk": item.size})
+            [item], {"foo_1.0.git1-r1_all.ipk": s.LiveAsset(item.size, "sha256:" + item.sha256, "uploaded")})
         self.assertEqual((len(upload), len(skip), extra), (0, 1, []))

@@ -49,7 +49,10 @@ depending on out-of-tree kernel modules RustWRT does not ship as thirdparty
 unsatisfiable once those are gone (`firewall`, `apfree-wifidog`,
 `luci-app-apfree-wifidog`, `luci-app-aw-bpf`, `luci-app-natter`).
 The sync verifies closure: no kept package depends solely on excluded
-names.
+names. Sixteen upstream-404 variants are retained as exact SHA-256 exclusions
+in known-broken-variants.json with their CI artifact provenance; new hashes
+for the same version are not silently excluded. Optional exclusion inputs are
+unioned with this registry.
 
 ## Sync
 
@@ -57,19 +60,39 @@ names.
 access to this repo):
 
 ```text
-python sync_thirdparty.py --dry-run          # plan only, no gh writes
+python sync_thirdparty.py --dry-run          # live inventory + plan, no gh writes
 python sync_thirdparty.py --tag thirdparty-25.12-all-part2   # one release
 python sync_thirdparty.py                    # all releases + manifest
 python sync_thirdparty.py --verify-only      # live vs plan, no writes
 python -m unittest discover -s tests         # unit tests
+# Repair only the exact pinned generation; dry-run first:
+python sync_thirdparty.py --repair-manifest-tag <tag> --repair-manifest-sha <sha256> --repair-expected-count <n> --dry-run
 ```
 
 Downloads stream through a small cache (`.sync-cache/`, evicted per
 batch), are verified against the index `Size`+`SHA256sum`, and upload
-with `gh release upload --clobber`. Re-runs are incremental: assets
-already live with the exact size are skipped. A generation is only
-complete when every release verifies and the manifest release is
-published; rustwrt-site is then pointed at the new manifest tag + sha256.
+with `gh release upload` (never clobber). Re-runs are incremental against
+the paginated GitHub inventory: assets are reused only when size, SHA-256
+digest and uploaded state all match. Existing asset URLs remain immutable.
+Conflicting filenames use a content-addressed hash suffix; full shards
+roll over into additional parts without pruning. A generation is only
+complete when every release and the immutable manifest asset verify,
+then rustwrt-site is pointed at the new manifest tag + sha256.
+
+Repair mode validates the pinned immutable manifest hash, preserves every
+entry/stanza and healthy asset URL, and remaps only assets with invalid
+GitHub digest/size/state. It does not read changing upstream indexes.
+The workflow is manual dispatch only; use source=repair with exact tag,
+hash and expected remap count. Upload verification precedes publishing,
+and site pinning remains a separate reviewed action.
+
+Pruning is intentionally disabled in the sync command/workflow: the
+current pinned public generation must remain downloadable while a new
+generation is built. After the new manifest is published, the site pin
+must deploy and public URLs/indices must verify. Only then may a separately
+reviewed exact old-asset deletion plan run, retaining any assets referenced
+by the current public pin and any other explicitly retained generations.
+Never use live upstream churn as the deletion allowlist.
 
 Packages keep their upstream licenses; this repo only mirrors the files
 listed by the signed RustWRT thirdparty index.

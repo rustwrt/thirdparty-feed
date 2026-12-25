@@ -10,12 +10,20 @@ on:
       source:
         description: "Index source: upstream kiddin9 churn or signed public index"
         type: choice
-        options: [upstream, signed]
+        options: [upstream, signed, repair]
         default: upstream
-      prune_extra:
-        description: "Delete live assets not in plan (only after site pin moved to new manifest)"
-        type: boolean
-        default: false
+      repair_manifest_tag:
+        description: "Exact pinned manifest tag (repair mode only)"
+        required: false
+        default: ""
+      repair_manifest_sha:
+        description: "Exact pinned manifest full SHA-256"
+        required: false
+        default: ""
+      repair_expected_count:
+        description: "Expected suspect asset count (repair mode only)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -39,16 +47,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EXCLUDE_BROKEN: ${{ inputs.exclude_broken }}
+          SOURCE: ${{ inputs.source }}
+          REPAIR_TAG: ${{ inputs.repair_manifest_tag }}
+          REPAIR_SHA: ${{ inputs.repair_manifest_sha }}
+          REPAIR_COUNT: ${{ inputs.repair_expected_count }}
         run: |
           set -o pipefail
-          EXTRA=""
-          if [ -n "$EXCLUDE_BROKEN" ]; then
-            echo "$EXCLUDE_BROKEN" | tr ',' '\n' | python3 -c "import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))" > exclude.json
-            EXTRA="--exclude-sha-file exclude.json"
+          EXTRA=()
+          if [ "$SOURCE" = "repair" ]; then
+            test -z "$EXCLUDE_BROKEN" && test -n "$REPAIR_TAG" && test -n "$REPAIR_SHA" && test -n "$REPAIR_COUNT" || exit 2
+            EXTRA+=(--repair-manifest-tag "$REPAIR_TAG" --repair-manifest-sha "$REPAIR_SHA" --repair-expected-count "$REPAIR_COUNT")
+          else
+            if [ -n "$EXCLUDE_BROKEN" ]; then
+              echo "$EXCLUDE_BROKEN" | tr ',' '\n' | python3 -c "import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))" > exclude.json
+              EXTRA+=(--exclude-sha-file exclude.json)
+            fi
+            if [ "$SOURCE" = "upstream" ]; then EXTRA+=(--upstream); fi
           fi
-          if [ "${{ inputs.source }}" = "upstream" ]; then EXTRA="$EXTRA --upstream"; fi
-          if [ "${{ inputs.prune_extra }}" = "true" ]; then EXTRA="$EXTRA --prune-extra"; fi
-          python -u sync_thirdparty.py --batch-size 10 --jobs 3 --upload-jobs 3 --broken-out broken-variants.json $EXTRA 2>&1 | tee sync.log
+          python -u sync_thirdparty.py --batch-size 10 --jobs 3 --upload-jobs 3 --broken-out broken-variants.json "${EXTRA[@]}" 2>&1 | tee sync.log
       - name: Upload broken list
         if: always()
         uses: actions/upload-artifact@v4

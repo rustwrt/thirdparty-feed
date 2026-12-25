@@ -7,6 +7,15 @@ on:
         description: "Exclude broken variants from previous run artifact list (comma sha256)"
         required: false
         default: ""
+      source:
+        description: "Index source: upstream kiddin9 churn or signed public index"
+        type: choice
+        options: [upstream, signed]
+        default: upstream
+      prune_extra:
+        description: "Delete live assets not in plan (only after site pin moved to new manifest)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -37,7 +46,9 @@ jobs:
             echo "$EXCLUDE_BROKEN" | tr ',' '\n' | python3 -c "import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))" > exclude.json
             EXTRA="--exclude-sha-file exclude.json"
           fi
-          python -u sync_thirdparty.py --batch-size 10 --jobs 3 --upload-jobs 3 --prune-extra --broken-out broken-variants.json $EXTRA 2>&1 | tee sync.log
+          if [ "${{ inputs.source }}" = "upstream" ]; then EXTRA="$EXTRA --upstream"; fi
+          if [ "${{ inputs.prune_extra }}" = "true" ]; then EXTRA="$EXTRA --prune-extra"; fi
+          python -u sync_thirdparty.py --batch-size 10 --jobs 3 --upload-jobs 3 --broken-out broken-variants.json $EXTRA 2>&1 | tee sync.log
       - name: Upload broken list
         if: always()
         uses: actions/upload-artifact@v4

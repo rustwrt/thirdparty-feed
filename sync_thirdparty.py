@@ -59,6 +59,12 @@ from pathlib import Path
 
 DEFAULT_REPO = "rustwrt/thirdparty-feed"
 DEFAULT_BASE_URL = "https://rustwrt.pages.dev/releases/25.12/packages"
+# Upstream KWRT/kiddin9 (one source): --upstream reads indexes here so a
+# new mirror generation can be built from upstream churn directly. The
+# signed public index is built from the pinned manifest, so syncing from
+# it alone can never pick up upstream changes (chicken-and-egg).
+UPSTREAM_BASE_URL = "https://dl.openwrt.ai/releases/25.12/packages"
+UPSTREAM_CATEGORY = "kiddin9"
 RELEASE_PREFIX = "thirdparty-25.12"
 USER_AGENT = "rustwrt-thirdparty-feed-sync/2.0"
 GITHUB_ASSET_LIMIT = 2 * 1024 * 1024 * 1024  # 2 GiB per release asset
@@ -223,12 +229,13 @@ def parse_packages_index(text: str) -> list:
     return entries
 
 
-def index_url(base_url: str, arch: str) -> str:
-    return f"{base_url.rstrip('/')}/{arch}/thirdparty/Packages.gz"
+def index_url(base_url: str, arch: str, category: str = "thirdparty") -> str:
+    return f"{base_url.rstrip('/')}/{arch}/{category}/Packages.gz"
 
 
-def fetch_index(base_url: str, arch: str, opener=None) -> list:
-    url = index_url(base_url, arch)
+def fetch_index(base_url: str, arch: str, opener=None,
+                category: str = "thirdparty") -> list:
+    url = index_url(base_url, arch, category)
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     open_fn = opener or urllib.request.urlopen
     last_error = None
@@ -259,7 +266,8 @@ def _depends_alternatives(depends: str) -> list:
 
 
 def collect_files(indexes: dict, base_url: str, excluded=EXCLUDED_PACKAGES,
-                  excluded_shas=frozenset()):
+                  excluded_shas=frozenset(), category: str = "thirdparty",
+                  filter_foreign: bool = False):
     """Merge per-arch indexes into exact-dedup variants + per-arch entries.
 
     Returns (files, by_arch, stats): files keyed by (filename, sha256);
@@ -268,6 +276,13 @@ def collect_files(indexes: dict, base_url: str, excluded=EXCLUDED_PACKAGES,
     Raises SyncError on unsafe entries, foreign-arch stanzas, or a kept
     package depending solely on excluded names (closure).
     """
+    if filter_foreign:
+        # Upstream kiddin9 leaks 1-2 foreign-arch entries per index; the
+        # signer drops them the same way before signing. Never mirror a
+        # foreign-arch entry into an arch index.
+        indexes = {arch: [e for e in entries
+                           if e.get("Architecture") in (arch, "all", "noarch")]
+                   for arch, entries in indexes.items()}
     files: dict = {}
     by_arch: dict = {}
     stats = {}
@@ -346,7 +361,7 @@ def collect_files(indexes: dict, base_url: str, excluded=EXCLUDED_PACKAGES,
             source_url = (
                 filename
                 if filename.startswith(("http://", "https://"))
-                else f"{base_url.rstrip('/')}/{arch}/thirdparty/"
+                else f"{base_url.rstrip('/')}/{arch}/{category}/"
                 + urllib.parse.quote(filename)
             )
             key = (filename, sha256)
@@ -835,6 +850,13 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument("--category", default="thirdparty",
+                        help="index category under <arch>/ (kiddin9 upstream)")
+    parser.add_argument("--filter-foreign", action="store_true",
+                        help="drop foreign-arch entries (upstream leak)")
+    parser.add_argument("--upstream", action="store_true",
+                        help="sync from upstream KWRT/kiddin9 directly "
+                             "(base-url/category/filter-foreign preset)")
     parser.add_argument("--arch", action="append", default=[],
                         help="arch to include (repeatable/comma-separated); "
                              "default: all 15. Partial arch sets change "
@@ -871,6 +893,12 @@ def main(argv=None) -> int:
     parser.add_argument("--no-manifest-publish", action="store_true",
                         help="do not publish the manifest release at the end")
     args = parser.parse_args(argv)
+    if args.upstream:
+        args.base_url = UPSTREAM_BASE_URL
+        args.category = UPSTREAM_CATEGORY
+        args.filter_foreign = True
+    print(f"source base={args.base_url} category={args.category} "
+          f"filter_foreign={args.filter_foreign}")
 
     arches = []
     for value in args.arch:
@@ -886,7 +914,7 @@ def main(argv=None) -> int:
     indexes = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         fetched = dict(zip(arches, pool.map(
-            lambda arch: fetch_index(args.base_url, arch), arches)))
+            lambda arch: fetch_index(args.base_url, arch, category=args.category), arches)))
     for arch in arches:
         indexes[arch] = fetched[arch]
         print(f"index {arch}: {len(indexes[arch])} entries", flush=True)
@@ -898,6 +926,8 @@ def main(argv=None) -> int:
         print(f"excluding {len(excluded_shas)} broken variants")
     args._broken = []
     files, by_arch, stats = collect_files(indexes, args.base_url,
+                                          category=args.category,
+                                          filter_foreign=args.filter_foreign,
                                           excluded_shas=excluded_shas)
     releases = plan_releases(files, args.max_assets)
 

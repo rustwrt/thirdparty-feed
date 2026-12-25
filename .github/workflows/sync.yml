@@ -10,10 +10,10 @@ on:
       source:
         description: "Index source: upstream kiddin9 churn or signed public index"
         type: choice
-        options: [upstream, signed, repair]
+        options: [upstream, signed, repair, supplement]
         default: upstream
       repair_manifest_tag:
-        description: "Exact pinned manifest tag (repair mode only)"
+        description: "Exact pinned manifest tag (repair/supplement)"
         required: false
         default: ""
       repair_manifest_sha:
@@ -21,7 +21,7 @@ on:
         required: false
         default: ""
       repair_expected_count:
-        description: "Expected suspect asset count (repair mode only)"
+        description: "Expected remap/add count (repair/supplement)"
         required: false
         default: ""
 
@@ -54,9 +54,10 @@ jobs:
         run: |
           set -o pipefail
           EXTRA=()
-          if [ "$SOURCE" = "repair" ]; then
+          if [ "$SOURCE" = "repair" ] || [ "$SOURCE" = "supplement" ]; then
             test -z "$EXCLUDE_BROKEN" && test -n "$REPAIR_TAG" && test -n "$REPAIR_SHA" && test -n "$REPAIR_COUNT" || exit 2
             EXTRA+=(--repair-manifest-tag "$REPAIR_TAG" --repair-manifest-sha "$REPAIR_SHA" --repair-expected-count "$REPAIR_COUNT")
+            if [ "$SOURCE" = "supplement" ]; then EXTRA+=(--supplement-bubblewrap); fi
           else
             if [ -n "$EXCLUDE_BROKEN" ]; then
               echo "$EXCLUDE_BROKEN" | tr ',' '\n' | python3 -c "import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))" > exclude.json

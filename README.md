@@ -86,6 +86,15 @@ The workflow is manual dispatch only; use source=repair with exact tag,
 hash and expected remap count. Upload verification precedes publishing,
 and site pinning remains a separate reviewed action.
 
+The narrowly scoped supplement mode uses source=supplement and the
+reviewed repaired base manifest 5b888b51 plus its full SHA-256 and count 5.
+It adds only exact bubblewrap 0.13.1-r1 variants for x86_64 and four
+aarch64 arches, verifies upstream index, digest, size, IPK control and
+installed file paths, and refuses all changes to pinned existing entries.
+This is not an arbitrary package override mode; no APK ownership policy
+is changed. Validate the signed public feed and native VM installation
+after publication before considering the provider usable.
+
 Pruning is intentionally disabled in the sync command/workflow: the
 current pinned public generation must remain downloadable while a new
 generation is built. After the new manifest is published, the site pin

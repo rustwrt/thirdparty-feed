@@ -149,6 +149,45 @@ class UpstreamMode(unittest.TestCase):
                 self.assertEqual(args[:3],["release","upload",tag])
                 self.assertNotIn("--clobber",args)
 
+    def test_supplement_adds_only_allowed_variants(self):
+        indexes={arch:[] for arch in st.ARCHES}
+        for arch in st.BUBBLEWRAP_ALLOW:
+            row=entry("dsh-native",arch)
+            row["Depends"]="bubblewrap (>=0.13.1-1)"
+            row["_stanza"]+="\nDepends: bubblewrap (>=0.13.1-1)"
+            indexes[arch]=[row]
+        oldfiles, oldarch, _=st.collect_files(indexes,st.UPSTREAM_BASE_URL,category="kiddin9")
+        st.plan_releases(oldfiles)
+        pinned=st.build_manifest(oldfiles,oldarch,st.DEFAULT_REPO,"old")
+        inventory={}
+        for a in pinned["assets"]:
+            inventory.setdefault(a["release_tag"],{})[a["asset_name"]]=st.LiveAsset(a["size"],"sha256:"+a["sha256"],"uploaded")
+        def fresh(base,arch,category):
+            sha,size=st.BUBBLEWRAP_ALLOW[arch]
+            r=entry("bubblewrap",arch,f"bubblewrap_0.13.1-r1_{arch}.ipk")
+            r.update(Version="0.13.1-r1",Size=str(size),SHA256sum=sha,Depends="libc")
+            return [r]
+        with patch.object(st,"fetch_index",side_effect=fresh),patch.object(st,"fetch_bubblewrap_payload") as validate:
+            out, files, releases, additions=st.supplement_bubblewrap_plan(pinned,inventory,st.DEFAULT_REPO,"new")
+        self.assertEqual(validate.call_count,5)
+        self.assertEqual(len(additions),5)
+        self.assertEqual(out["entry_count"],pinned["entry_count"]+5)
+        self.assertEqual(out["assets"][:len(pinned["assets"])],pinned["assets"])
+        for arch, rows in pinned["entries_by_arch"].items():
+            self.assertEqual(out["entries_by_arch"][arch][:len(rows)],rows)
+        self.assertEqual(out["excluded_packages"],pinned["excluded_packages"])
+        self.assertEqual(out["broken_variants"],pinned["broken_variants"])
+        with patch.object(st,"fetch_index",return_value=[]),self.assertRaises(st.SyncError):
+            st.supplement_bubblewrap_plan(pinned,inventory,st.DEFAULT_REPO,"new")
+        with self.assertRaises(st.SyncError):
+            st.supplement_bubblewrap_plan(pinned,{},st.DEFAULT_REPO,"new")
+        with self.assertRaises(st.SyncError):
+            st.validate_bubblewrap_payload(b"wrong","x86_64")
+
+    def test_supplement_requires_exact_pin_and_count(self):
+        with self.assertRaises(SystemExit):
+            st.main(["--supplement-bubblewrap","--dry-run"])
+
     def test_prune_flag_fails_before_network(self):
         with self.assertRaises(SystemExit):
             st.main(["--prune-extra"])

@@ -50,6 +50,7 @@ import os
 import re
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.parse
@@ -70,6 +71,24 @@ USER_AGENT = "rustwrt-thirdparty-feed-sync/2.0"
 GITHUB_ASSET_LIMIT = 2 * 1024 * 1024 * 1024  # 2 GiB per release asset
 MANIFEST_ASSET = "thirdparty-manifest.json.gz"
 KNOWN_BROKEN_FILE = Path(__file__).with_name("known-broken-variants.json")
+# Reviewed, narrow supplier payload allowlist. This mode is not a generic
+# way to inject arbitrary packages or replace existing providers.
+SUPPLEMENT_PIN_TAG = "thirdparty-25.12-manifest-20261225-5b888b51"
+SUPPLEMENT_PIN_SHA = "5b888b51df8a0afae674bd6c72b72696d7952fade8297b7f9d73b7ef125b5e17"
+BUBBLEWRAP_ALLOW = {
+    "x86_64": ("c2694dfa39ca42ccbcb06bb227d4a1c52a826063127c47cf6e444fc25c1e0986", 51281),
+    "aarch64_generic": ("491901343c7036653d96f598e6c445b19736fb6f0beecfa3c437a5eb601d15b0", 52374),
+    "aarch64_cortex-a53": ("37f0d89e17cbc9859a89029454978195d8f79a2670b2177a06da3a8d8d14e5ca", 52390),
+    "aarch64_cortex-a72": ("b64014bd8eea706654d6a7997a06b671c357885747d00885f80877ccbceca399", 52421),
+    "aarch64_cortex-a76": ("e82f888569f0b95b093a17e035cdac2ef430c599859a7f005fb10012981d3338", 52417),
+}
+BUBBLEWRAP_FILES = frozenset({
+    "lib/upgrade/keep.d/bubblewrap", "usr/bin/bwrap",
+    "usr/share/licenses/bubblewrap/COPYING",
+    "usr/share/licenses/bubblewrap/COPYING.LIB",
+    "usr/share/licenses/bubblewrap/LICENSE",
+    "usr/share/licenses/bubblewrap/libcap-license.txt",
+})
 
 # The 15 architectures for which the thirdparty index exists (verified
 # 2026-12-23 against rustwrt.pages.dev; other arches have no thirdparty).
@@ -864,7 +883,10 @@ def sync_release(tag: str, items: list, args, cache_dir: Path,
             for future in concurrent.futures.as_completed(futures):
                 item = futures[future]
                 try:
-                    paths.append(future.result())
+                    path = future.result()
+                    if args.supplement_bubblewrap and item.package == "bubblewrap":
+                        validate_bubblewrap_payload(path.read_bytes(), item.architecture)
+                    paths.append(path)
                 except Exception as error:  # noqa: BLE001
                     failures.append((item, error))
         try:
@@ -1071,6 +1093,121 @@ def repair_manifest_plan(manifest: dict, live_by_tag: dict, repo: str,
     return revised, files, releases, mappings
 
 
+def ipk_members(data: bytes):
+    """Read archive member bytes without extraction; support ar and tar IPK."""
+    if data.startswith(b"!<arch>\n"):
+        offset = 8
+        while offset < len(data):
+            header = data[offset:offset + 60]
+            if len(header) != 60 or header[58:] != b"`\n":
+                raise SyncError("malformed IPK ar header")
+            name = header[:16].decode("ascii").strip().rstrip("/")
+            size = int(header[48:58])
+            offset += 60
+            if size < 0 or offset + size > len(data):
+                raise SyncError("malformed IPK ar member size")
+            yield name, data[offset:offset + size]
+            offset += size + size % 2
+    else:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+            for member in archive:
+                if member.isfile():
+                    yield member.name.removeprefix("./"), archive.extractfile(member).read()
+
+
+def validate_bubblewrap_payload(data: bytes, arch: str):
+    """Validate exact approved bytes, package control and bounded file set."""
+    expected = BUBBLEWRAP_ALLOW.get(arch)
+    if expected is None or (hashlib.sha256(data).hexdigest(), len(data)) != expected:
+        raise SyncError(f"{arch}: bubblewrap payload is not exact approved digest/size")
+    outer = dict(ipk_members(data))
+    if set(outer) != {"debian-binary", "control.tar.gz", "data.tar.gz"}:
+        raise SyncError(f"{arch}: unexpected IPK outer members")
+    with tarfile.open(fileobj=io.BytesIO(outer["control.tar.gz"]), mode="r:*") as archive:
+        controls = [m for m in archive if m.isfile() and m.name.removeprefix("./") == "control"]
+        if len(controls) != 1:
+            raise SyncError(f"{arch}: missing or duplicate IPK control")
+        ctrl = parse_packages_index(archive.extractfile(controls[0]).read().decode("utf-8"))
+        if len(ctrl) != 1 or any(ctrl[0].get(k) != v for k, v in {
+            "Package": "bubblewrap", "Version": "0.13.1-r1",
+            "Architecture": arch, "Depends": "libc", "Provides": "bubblewrap-any",
+        }.items()):
+            raise SyncError(f"{arch}: unexpected bubblewrap control fields")
+    paths = set()
+    with tarfile.open(fileobj=io.BytesIO(outer["data.tar.gz"]), mode="r:*") as archive:
+        for member in archive:
+            name = member.name.removeprefix("./")
+            if member.isdir():
+                if name.startswith("/") or ".." in name.split("/"):
+                    raise SyncError(f"{arch}: unsafe data directory")
+                continue
+            if not member.isfile() or name in paths:
+                raise SyncError(f"{arch}: unexpected or duplicate IPK data member")
+            paths.add(name)
+            if name == "usr/bin/bwrap" and not member.mode & 0o111:
+                raise SyncError(f"{arch}: bwrap not executable")
+    if paths != BUBBLEWRAP_FILES:
+        raise SyncError(f"{arch}: unexpected bubblewrap installed paths")
+
+
+def fetch_bubblewrap_payload(item: PackageFile):
+    expected = BUBBLEWRAP_ALLOW[item.architecture]
+    req = urllib.request.Request(item.source_url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=90) as response:
+        data = response.read(expected[1] + 1)
+    validate_bubblewrap_payload(data, item.architecture)
+
+
+def supplement_bubblewrap_plan(pinned: dict, live_by_tag: dict, repo: str,
+                               generated_at: str, max_assets: int = 950):
+    """Add exactly five reviewed providers to a fully healthy pinned base."""
+    revised, old_files, old_releases, remaps = repair_manifest_plan(
+        pinned, live_by_tag, repo, generated_at, max_assets)
+    if remaps:
+        raise SyncError("supplement base has invalid assets; repair it first")
+    indexes = {}
+    for arch, expected in BUBBLEWRAP_ALLOW.items():
+        previous = pinned["entries_by_arch"][arch]
+        if any(row["package"] == "bubblewrap" for row in previous):
+            raise SyncError(f"{arch}: supplement would replace pinned bubblewrap")
+        if not any(row["package"] == "dsh-native" and
+                   "bubblewrap (>=0.13.1-1)" in row["stanza"] for row in previous):
+            raise SyncError(f"{arch}: pinned dependency requirement changed")
+        rows = fetch_index(UPSTREAM_BASE_URL, arch, category=UPSTREAM_CATEGORY)
+        matches = [r for r in rows if r.get("Package") == "bubblewrap" and
+                   r.get("Version") == "0.13.1-r1" and
+                   r.get("Architecture") == arch and r.get("Depends") == "libc" and
+                   (r.get("SHA256sum"), r.get("Size")) == (expected[0], str(expected[1]))]
+        if len(matches) != 1:
+            raise SyncError(f"{arch}: exact approved upstream bubblewrap metadata unavailable")
+        indexes[arch] = matches
+    excluded = load_broken_shas(KNOWN_BROKEN_FILE)
+    additions, by_arch, _ = collect_files(indexes, UPSTREAM_BASE_URL,
+        excluded_shas=excluded, category=UPSTREAM_CATEGORY, filter_foreign=True)
+    if len(additions) != len(BUBBLEWRAP_ALLOW) or set(additions) & set(old_files):
+        raise SyncError("supplement changed, duplicate or excluded variants")
+    # Validate upstream bytes and internal control even on --dry-run; no
+    # unverified payload is ever advertised or downloaded into the mirror.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        list(pool.map(fetch_bubblewrap_payload, additions.values()))
+    new_releases = incremental_releases(additions, live_by_tag, max_assets)
+    used = {item.github_name for item in old_files.values()}
+    if used & {item.github_name for item in additions.values()}:
+        raise SyncError("supplement asset name conflicts with pinned generation")
+    extra = build_manifest(additions, by_arch, repo, generated_at,
+                           broken_variants=pinned["broken_variants"],
+                           state_time=pinned["state_time"])
+    revised["assets"].extend(extra["assets"])
+    for arch, rows in extra["entries_by_arch"].items():
+        revised["entries_by_arch"][arch].extend(rows)
+    for field in ("asset_count", "entry_count", "total_bytes"):
+        revised[field] += extra[field]
+    for tag, items in new_releases.items():
+        old_releases.setdefault(tag, []).extend(items)
+    old_files.update(additions)
+    return revised, old_files, old_releases, extra["assets"]
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", default=DEFAULT_REPO)
@@ -1079,7 +1216,9 @@ def main(argv=None) -> int:
                         help="index category under <arch>/ (kiddin9 upstream)")
     parser.add_argument("--filter-foreign", action="store_true",
                         help="drop foreign-arch entries (upstream leak)")
-    parser.add_argument("--repair-manifest-tag", help="repair this immutable pinned manifest only")
+    parser.add_argument("--supplement-bubblewrap", action="store_true",
+                        help="add only five reviewed bubblewrap provider variants")
+    parser.add_argument("--repair-manifest-tag", help="exact immutable repair/supplement base")
     parser.add_argument("--repair-manifest-sha", help="full pinned manifest SHA-256")
     parser.add_argument("--repair-expected-count", type=int,
                         help="fail unless exactly this many pinned assets need remapping")
@@ -1129,7 +1268,12 @@ def main(argv=None) -> int:
                       or args.exclude_sha_file or args.state_time):
         parser.error("repair requires exact tag and SHA, full pinned manifest only")
     if args.repair_expected_count is not None and not repairing:
-        parser.error("--repair-expected-count requires repair mode")
+        parser.error("--repair-expected-count requires repair/supplement mode")
+    if args.supplement_bubblewrap and (not repairing or
+            args.repair_manifest_tag != SUPPLEMENT_PIN_TAG or
+            args.repair_manifest_sha != SUPPLEMENT_PIN_SHA or
+            args.repair_expected_count != len(BUBBLEWRAP_ALLOW)):
+        parser.error("supplement requires exact reviewed base tag/SHA and expected count five")
     if args.upstream:
         args.base_url = UPSTREAM_BASE_URL
         args.category = UPSTREAM_CATEGORY
@@ -1154,16 +1298,23 @@ def main(argv=None) -> int:
         pinned = fetch_pinned_manifest(args.repo, args.repair_manifest_tag,
                                        args.repair_manifest_sha)
         live_by_tag = gh_inventory(args.repo)
-        manifest, files, releases, mappings = repair_manifest_plan(
-            pinned, live_by_tag, args.repo, generated_at, args.max_assets)
-        if args.repair_expected_count is not None and len(mappings) != args.repair_expected_count:
-            raise SyncError(f"repair expected {args.repair_expected_count} remaps; found {len(mappings)}")
-        if not mappings:
-            print("Pinned manifest already matches live assets; no repair generation needed")
-            return 0
-        print(f"REPAIR PLAN entries={manifest['entry_count']} assets={len(files)} remap={len(mappings)}")
-        for filename, sha, old_url, new_url in mappings:
-            print(f"REMAP {filename} sha256={sha} {old_url} -> {new_url}")
+        if args.supplement_bubblewrap:
+            manifest, files, releases, additions = supplement_bubblewrap_plan(
+                pinned, live_by_tag, args.repo, generated_at, args.max_assets)
+            print(f"SUPPLEMENT PLAN entries={manifest['entry_count']} assets={len(files)} add={len(additions)}")
+            for item in additions:
+                print(f"ADD {item['filename']} size={item['size']} sha256={item['sha256']} {item['github_url']}")
+        else:
+            manifest, files, releases, mappings = repair_manifest_plan(
+                pinned, live_by_tag, args.repo, generated_at, args.max_assets)
+            if args.repair_expected_count is not None and len(mappings) != args.repair_expected_count:
+                raise SyncError(f"repair expected {args.repair_expected_count} remaps; found {len(mappings)}")
+            if not mappings:
+                print("Pinned manifest already matches live assets; no repair generation needed")
+                return 0
+            print(f"REPAIR PLAN entries={manifest['entry_count']} assets={len(files)} remap={len(mappings)}")
+            for filename, sha, old_url, new_url in mappings:
+                print(f"REMAP {filename} sha256={sha} {old_url} -> {new_url}")
     else:
         indexes = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:

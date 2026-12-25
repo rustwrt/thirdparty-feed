@@ -33,5 +33,11 @@ class UpstreamMode(unittest.TestCase):
         with self.assertRaises(st.SyncError):
             st.collect_files(indexes, st.DEFAULT_BASE_URL)
 
+    def test_capacity_prune_count(self):
+        self.assertEqual(st.capacity_prune_count(946, 81, 77), 27)
+        self.assertEqual(st.capacity_prune_count(949, 58, 57), 7)
+        self.assertEqual(st.capacity_prune_count(900, 50, 10), 0)
+        self.assertEqual(st.capacity_prune_count(990, 50, 5), 5)
+
 if __name__ == "__main__":
     unittest.main()

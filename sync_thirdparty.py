@@ -728,6 +728,12 @@ def download_verified(item: PackageFile, cache_dir: Path) -> Path:
     raise SyncError(f"download failed for {item.filename}: {last_error}")
 
 
+def capacity_prune_count(live_count: int, new_count: int,
+                         extra_count: int, cap: int = 1000) -> int:
+    """Extra assets to delete so live + new uploads fit the release cap."""
+    return max(0, min(extra_count, live_count + new_count - cap))
+
+
 def sync_release(tag: str, items: list, args, cache_dir: Path,
                  previous: dict | None = None) -> dict:
     live = gh_list_assets(args.repo, tag)
@@ -743,6 +749,21 @@ def sync_release(tag: str, items: list, args, cache_dir: Path,
               flush=True)
     if not items:
         raise SyncError(f"[{tag}] desired set is empty; refusing to sync")
+    # GitHub caps a release at 1000 assets. A full all-part release plus
+    # previous-generation extras plus new renamed variants exceeds it and
+    # uploads fail 422 mid-sync. Prune only as many extra (not-desired)
+    # assets as capacity requires, before uploading; the rest stay until
+    # an explicit --prune-extra after the site pin moves.
+    new_names = [item.github_name for item in upload
+                 if item.github_name not in live]
+    prune_for_capacity = capacity_prune_count(len(live), len(new_names),
+                                              len(extra))
+    if prune_for_capacity:
+        for name in extra[:prune_for_capacity]:
+            gh_delete_asset(args.repo, tag, name)
+        print(f"[{tag}] pruned {prune_for_capacity} extra assets for "
+              f"1000-asset release capacity", flush=True)
+        extra = extra[prune_for_capacity:]
     gh_ensure_release(
         args.repo, tag,
         "Mirror of kiddin9/thirdparty .ipk files listed by the signed "

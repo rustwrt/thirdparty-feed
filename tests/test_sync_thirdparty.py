@@ -204,6 +204,20 @@ class PlanTest(unittest.TestCase):
         upload, skip, _ = s.plan_diff(items, live, previous)
         self.assertEqual(len(upload), 1)
 
+    def test_pre_manifest_extra_does_not_block_publish(self):
+        files, _, _ = s.collect_files(two_arch_indexes(), "https://x")
+        releases = s.plan_releases(files, 950)
+        live = {tag: {i.github_name: i.size for i in items}
+                for tag, items in releases.items()}
+        tag = sorted(releases)[0]
+        live[tag]["stale_1_all.ipk"] = 5
+        extra = s.pre_manifest_extra(releases, live)
+        self.assertEqual(extra, {tag: ["stale_1_all.ipk"]})
+        # Missing desired asset still fails closed.
+        live[tag].pop(releases[tag][0].github_name)
+        with self.assertRaises(s.SyncError):
+            s.pre_manifest_extra(releases, live)
+
 
 class ManifestTest(unittest.TestCase):
     def test_manifest_schema_and_deterministic_gzip(self):

@@ -863,6 +863,25 @@ def sync_release(tag: str, items: list, args, cache_dir: Path,
             "bytes": total, "missing": len(missing)}
 
 
+def pre_manifest_extra(releases, live_by_tag):
+    """Extra live assets per tag; raise only when desired assets missing.
+
+    Extra assets belong to the previous generation and must stay live
+    until rustwrt-site pins the new manifest, so they never block
+    publishing it.  Pruning happens in a later --prune-extra run.
+    """
+    extra_by_tag = {}
+    for tag in sorted(releases):
+        upload, _skip, extra = plan_diff(releases[tag], live_by_tag[tag])
+        if upload:
+            raise SyncError(
+                f"[{tag}] pre-manifest verify failed: "
+                f"missing={len(upload)} extra={len(extra)}")
+        if extra:
+            extra_by_tag[tag] = extra
+    return extra_by_tag
+
+
 def format_gb(byte_count: int) -> str:
     return f"{byte_count / 1e9:.3f} GB"
 
@@ -1034,13 +1053,14 @@ def main(argv=None) -> int:
     if full and not args.limit and not args.no_manifest_publish:
         # Manifest is the commit point: publish only after every release
         # verified above.  Re-verify all tags cheaply before publishing.
-        for tag in sorted(releases):
-            live = gh_list_assets(args.repo, tag)
-            upload, _skip, extra = plan_diff(releases[tag], live)
-            if upload or extra:
-                raise SyncError(
-                    f"[{tag}] pre-manifest verify failed: "
-                    f"missing={len(upload)} extra={len(extra)}")
+        live_by_tag = {tag: gh_list_assets(args.repo, tag)
+                       for tag in sorted(releases)}
+        extra_by_tag = pre_manifest_extra(releases, live_by_tag)
+        extra_total = sum(len(v) for v in extra_by_tag.values())
+        if extra_total:
+            print(f"pre-manifest verify: missing=0 extra={extra_total} "
+                  f"across {len(extra_by_tag)} releases (previous "
+                  "generation; prune after site pin moves)", flush=True)
         manifest_path = cache_dir / MANIFEST_ASSET
         manifest_path.write_bytes(manifest_gz)
         gh_ensure_release(
